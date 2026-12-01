@@ -36,13 +36,24 @@ airbit/
 │   ├── svd_itq.py          # Truncated/randomized SVD, Joint-ITQ Procrustes rotation, Dual-SVID ALS
 │   ├── littlebit_linear.py # LittleBitLinear (two-step low-rank matmul, SmoothSignSTE, pack/unpack)
 │   └── packer.py           # Vectorized uint8 bit-packing/unpacking & atomic safetensors I/O
+├── runtime/
+│   ├── __init__.py         # Unified packed inference dispatcher (auto | triton | cpu | cpu_vnni | torch)
+│   ├── triton_kernel.py    # Phase 4a: Fused Triton bit-unpack + low-rank GEMV/GEMM CUDA kernels
+│   ├── cpu_kernel.py       # Phase 4b: Auto-build & loader for native C++20/pybind11 SIMD kernels
+│   └── csrc/
+│       └── packed_gemv.cpp # C++20 AVX-512F / AVX2 / AVX-VNNI / ARM NEON packed binary GEMV/GEMM
 ├── train/
 │   ├── blockwise.py        # Stage 3a: Streaming 1-block teacher vs student MSE + cosine trainer
 │   ├── chunked_kl.py       # Fused chunked top-K KL + next-token CE loss
-│   └── qat_trainer.py      # Stage 4: End-to-end offline QAT (grad-ckpt, optional 8-bit AdamW)
+│   ├── cpu_offload_optim.py# Phase 4c: Layer-wise CPUOffloadAdamW with immediate grad offload
+│   └── qat_trainer.py      # Stage 4: End-to-end offline QAT (grad-ckpt, 8-bit AdamW, CPU offload)
+├── studio/
+│   ├── jobs.py             # Phase 5: Background job runner, live RAM/VRAM sampler & chat cache
+│   ├── server.py           # FastAPI REST + SSE backend for AirBit Local Web Studio
+│   └── static/index.html   # Zero-dependency dark dashboard (live charts + side-by-side chat)
 ├── eval/
 │   └── benchmark.py        # Perplexity, parameter footprint, RSS/VRAM peak, decode tok/s
-└── cli.py                  # Typer CLI entrypoint (`airbit`)
+└── cli.py                  # Typer CLI entrypoint (`airbit`, incl. `build-kernels` and `studio`)
 notebooks/
 └── colab_pro_gemma_airbit.ipynb  # Google Colab Pro GPU workflow for Gemma 2 / Gemma 3
 tests/                      # Unit & end-to-end Gemma 2 / Gemma 3 pytest suite
@@ -80,26 +91,27 @@ When modifying the codebase, **always preserve these invariants**:
 # Setup (Python 3.11–3.13 via uv)
 uv venv .venv --python 3.13
 source .venv/bin/activate
-uv pip install --torch-backend=cpu -e ".[dev]"   # CPU/laptop
+uv pip install --torch-backend=cpu -e ".[dev,native,studio]"   # CPU/laptop + SIMD + Studio
 # Or on CUDA / Colab Pro:
 # uv pip install -e ".[dev,cuda]"
 
-# Run full test suite (includes end-to-end Gemma 2 & Gemma 3 pipelines)
+# Run full test suite (includes end-to-end Gemma 2/3, SIMD kernels, CPU-offload QAT & Studio API)
 pytest -v
 
 # Run linter
 ruff check airbit tests
 
-# Verify CLI
+# Verify CLI & native SIMD kernel
 airbit --help
 airbit inspect
+airbit build-kernels
 ```
 
 ---
 
-## Roadmap & Next Engineering Milestones
+## Roadmap & Completed Engineering Milestones
 
-- **Phase 4a — Custom GPU Kernel:** Fused Triton bit-unpack + low-rank GEMV kernel (`airbit/runtime/triton_kernel.py`) for CUDA GPUs.
-- **Phase 4b — Native CPU SIMD Kernel:** C++20/pybind11 AVX2 / AVX-VNNI / AVX-512 / NEON packed binary GEMV kernel for fast laptop & edge inference without unpacking to FP16/BF16.
-- **Phase 4c — CPU-Offloaded Optimizer QAT:** Layer-wise optimizer state offloading for 27B–70B end-to-end QAT on 12–16 GB GPUs.
-- **Phase 5 — Local Web Studio UI:** FastAPI + lightweight local dashboard wrapping the CLI pipeline with live VRAM/loss charts and interactive chat comparison.
+- [x] **Phase 4a — Custom GPU Kernel:** Fused Triton bit-unpack + low-rank GEMV/GEMM kernels (`airbit/runtime/triton_kernel.py`) for CUDA GPUs.
+- [x] **Phase 4b — Native CPU SIMD Kernel:** C++20/pybind11 AVX-512F / AVX2 / AVX-VNNI / ARM NEON packed binary GEMV/GEMM kernel (`airbit/runtime/csrc/packed_gemv.cpp`, `airbit/runtime/cpu_kernel.py`) with runtime CPUID dispatch.
+- [x] **Phase 4c — CPU-Offloaded Optimizer QAT:** Layer-wise `CPUOffloadAdamW` (`airbit/train/cpu_offload_optim.py`) with immediate backward gradient offload for 27B–70B end-to-end QAT on 12–16 GB GPUs.
+- [x] **Phase 5 — Local Web Studio UI:** FastAPI + zero-dependency local dashboard (`airbit/studio/`, `airbit studio`) with SSE live VRAM/loss charts, budget planner, kernel micro-benchmark, and side-by-side chat comparison.

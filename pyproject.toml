@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "airbit"
-version = "0.1.0"
+version = "0.2.0"
 description = "Low-VRAM streaming sub-1-bit LLM compression and distillation (AirLLM streaming + LittleBit-2 latent factorization)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -26,10 +26,24 @@ dependencies = [
 dev = [
     "pytest>=8.0.0",
     "ruff>=0.6.0",
+    "httpx>=0.27.0",
 ]
 cuda = [
     "bitsandbytes>=0.45.0",
     "datasets>=3.0.0",
+    "triton>=3.0.0",
+]
+native = [
+    "pybind11>=2.13.0",
+]
+studio = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+]
+all = [
+    "pybind11>=2.13.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
 ]
 
 [project.scripts]
@@ -37,6 +51,10 @@ airbit = "airbit.cli:app"
 
 [tool.hatch.build.targets.wheel]
 packages = ["airbit"]
+artifacts = [
+    "airbit/runtime/csrc/*.cpp",
+    "airbit/studio/static/*.html",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

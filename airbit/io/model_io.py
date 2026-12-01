@@ -254,6 +254,7 @@ def load_airbit_causal_lm(
     device: str | torch.device = "auto",
     dtype: str | torch.dtype = "bfloat16",
     packed: bool | None = None,
+    runtime_backend: str | None = None,
 ) -> nn.Module:
     """Assemble a full Hugging Face CausalLM patched with LittleBitLinear layers (QAT or packed mode)."""
     ckpt = Path(checkpoint_dir).resolve()
@@ -280,6 +281,7 @@ def load_airbit_causal_lm(
                 rank=int(rank),
                 bias=orig.bias is not None,
                 dtype=dt,
+                runtime_backend=runtime_backend,
             )
             if use_packed:
                 lb.pack()

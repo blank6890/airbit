@@ -17,6 +17,7 @@ from airbit.eval.benchmark import evaluate_causal_lm
 from airbit.io.logit_cache import extract_teacher_logits_streaming
 from airbit.io.model_io import load_airbit_causal_lm, pack_airbit_checkpoint, stream_convert_model
 from airbit.io.streamer import SafetensorsLayerStreamer
+from airbit.runtime import benchmark_cpu_kernel, build_cpu_kernel, get_runtime_status
 from airbit.train.blockwise import run_blockwise_distillation
 from airbit.train.qat_trainer import run_offline_qat
 
@@ -94,6 +95,15 @@ def inspect(
     else:
         hw_table.add_row("CUDA GPU", "Not available (CPU/edge mode; use Colab Pro for fast QAT)")
     hw_table.add_row("Recommended Device / Dtype", f"{hw.recommended_device} / {hw.recommended_dtype}")
+    rt = get_runtime_status(auto_build_cpu=False)
+    triton_str = f"ready (v{rt['triton']['triton_version']})" if rt["triton"]["available"] else "unavailable"
+    cpu_simd = rt["cpu_simd"]
+    if cpu_simd["available"]:
+        simd_str = f"{cpu_simd['active_exact_isa']} (vnni={cpu_simd['active_vnni_isa']}, omp={cpu_simd['openmp_max_threads']}t)"
+    else:
+        simd_str = "not built (run `airbit build-kernels`)"
+    hw_table.add_row("Triton CUDA Kernel", triton_str)
+    hw_table.add_row("Native CPU SIMD Kernel", simd_str)
     console.print(hw_table)
 
     if model_id is not None:
@@ -119,6 +129,10 @@ def inspect(
         m_table.add_row("Stage 2 Convert Peak Mem", f"{budget.stage2_peak_mem_gb:.2f} GB")
         m_table.add_row("Stage 3a Blockwise Peak Mem", f"{budget.stage3a_blockwise_peak_mem_gb:.2f} GB")
         m_table.add_row("Stage 4 Full-GPU QAT Mem", f"{budget.stage4_qat_full_gpu_mem_gb:.2f} GB")
+        m_table.add_row(
+            "Stage 4 CPU-Offload QAT Mem",
+            f"{budget.stage4_qat_cpu_offload_gpu_mem_gb:.2f} GB VRAM + {budget.stage4_qat_cpu_offload_ram_gb:.1f} GB RAM",
+        )
         m_table.add_row("Recommended Strategy", budget.recommended_qat_strategy)
         console.print(m_table)
 
@@ -269,6 +283,11 @@ def qat(
     grad_accum: int = typer.Option(4, "--grad-accum", help="Gradient accumulation steps."),
     chunk_size: int = typer.Option(128, "--chunk-size", help="Sequence chunk size for chunked KL loss."),
     use_8bit_adam: bool = typer.Option(False, "--use-8bit-adam", help="Use bitsandbytes 8-bit AdamW on CUDA."),
+    cpu_offload_optimizer: bool = typer.Option(
+        False,
+        "--cpu-offload-optimizer/--no-cpu-offload-optimizer",
+        help="Offload AdamW FP32 states & gradients layer-wise to CPU RAM (0 optimizer VRAM).",
+    ),
     grad_ckpt: bool = typer.Option(True, "--grad-ckpt/--no-grad-ckpt", help="Enable gradient checkpointing."),
     device: str = typer.Option("auto", "--device", help="Device: auto | cuda | cpu."),
     dtype: str = typer.Option("bfloat16", "--dtype", help="Compute dtype."),
@@ -284,6 +303,7 @@ def qat(
         grad_accum_steps=grad_accum,
         chunk_size=chunk_size,
         use_8bit_adam=use_8bit_adam,
+        cpu_offload_optimizer=cpu_offload_optimizer,
         gradient_checkpointing=grad_ckpt,
         device=device,
         dtype=dtype,
@@ -318,16 +338,17 @@ def bench(
     num_samples: int = typer.Option(8, "--num-samples", help="Number of eval sequences."),
     seq_len: int = typer.Option(128, "--seq-len", help="Sequence length for perplexity."),
     gen_tokens: int = typer.Option(32, "--gen-tokens", help="Tokens to generate for tok/s measurement."),
+    backend: str = typer.Option("auto", "--backend", help="Packed kernel backend: auto | cpu | cpu_vnni | triton | torch."),
     device: str = typer.Option("auto", "--device", help="Device: auto | cuda | cpu."),
     dtype: str = typer.Option("bfloat16", "--dtype", help="Compute dtype."),
 ) -> None:
     """Benchmark perplexity, memory footprint, and generation tok/s of an AirBit model."""
     dev = resolve_device(device)
-    model = load_airbit_causal_lm(checkpoint, device=dev, dtype=dtype)
+    model = load_airbit_causal_lm(checkpoint, device=dev, dtype=dtype, runtime_backend=backend)
     tokens = _load_token_sequences(checkpoint, dataset, num_samples=num_samples, seq_len=seq_len)
     res = evaluate_causal_lm(model, tokens, device=dev, gen_tokens=gen_tokens)
 
-    table = Table(title=f"AirBit Benchmark: {checkpoint}")
+    table = Table(title=f"AirBit Benchmark: {checkpoint} (backend={backend})")
     table.add_column("Metric", style="cyan")
     table.add_column("Value", style="green")
     table.add_row("Perplexity", f"{res.perplexity:.4f} (NLL={res.avg_nll:.4f})")
@@ -343,6 +364,7 @@ def bench(
 def chat(
     checkpoint: str = typer.Argument(..., help="AirBit checkpoint directory (QAT or packed)."),
     max_new_tokens: int = typer.Option(128, "--max-new-tokens", help="Maximum generated tokens per turn."),
+    backend: str = typer.Option("auto", "--backend", help="Packed kernel backend: auto | cpu | cpu_vnni | triton | torch."),
     device: str = typer.Option("auto", "--device", help="Device: auto | cuda | cpu."),
     dtype: str = typer.Option("bfloat16", "--dtype", help="Compute dtype."),
 ) -> None:
@@ -350,9 +372,9 @@ def chat(
     from transformers import AutoTokenizer
 
     dev = resolve_device(device)
-    console.print(f"Loading AirBit model from [bold]{checkpoint}[/bold] on {dev}...")
+    console.print(f"Loading AirBit model from [bold]{checkpoint}[/bold] on {dev} (backend={backend})...")
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
-    model = load_airbit_causal_lm(checkpoint, device=dev, dtype=dtype)
+    model = load_airbit_causal_lm(checkpoint, device=dev, dtype=dtype, runtime_backend=backend)
     model.eval()
 
     console.print("[bold green]Ready! Type 'exit' or Ctrl+C to quit.[/bold green]")
@@ -374,6 +396,62 @@ def chat(
             )
         reply = tokenizer.decode(output_ids[0][inputs["input_ids"].shape[1] :], skip_special_tokens=True)
         console.print(f"[bold magenta]AirBit>[/bold magenta] {reply}")
+
+
+@app.command("build-kernels")
+def build_kernels(
+    force: bool = typer.Option(False, "--force", help="Force recompile native C++20 SIMD extension."),
+    run_bench: bool = typer.Option(True, "--bench/--no-bench", help="Run a quick GEMV micro-benchmark after building."),
+) -> None:
+    """Compile the native C++20/pybind11 CPU SIMD packed GEMV kernel and report speedup."""
+    so_path = build_cpu_kernel(force=force)
+    console.print(f"[bold green]Native C++20 SIMD kernel ready:[/bold green] {so_path}")
+    rt = get_runtime_status(auto_build_cpu=False)
+    console.print(f"Active SIMD ISA: [bold cyan]{rt['cpu_simd']}[/bold cyan]")
+
+    if run_bench:
+        res = benchmark_cpu_kernel(in_features=2048, out_features=2048, rank=512, batch_tokens=1, iters=25)
+        table = Table(title="Packed GEMV Micro-Benchmark (M=1, 2048x2048, rank=512)")
+        table.add_column("Backend", style="cyan")
+        table.add_column("Latency", style="green")
+        table.add_column("Speedup", style="magenta")
+        table.add_row("PyTorch Unpack", f"{res['torch_ms']:.3f} ms", "1.00x")
+        if "simd_ms" in res:
+            table.add_row(
+                f"C++20 SIMD ({res['simd_info']['active_exact_isa']})",
+                f"{res['simd_ms']:.3f} ms",
+                f"{res['speedup_vs_torch']:.2f}x",
+            )
+        if "vnni_ms" in res:
+            table.add_row(
+                "C++20 AVX-VNNI (INT8)",
+                f"{res['vnni_ms']:.3f} ms",
+                f"{res['vnni_speedup_vs_torch']:.2f}x (rel_err={res['vnni_rel_err']})",
+            )
+        console.print(table)
+
+
+@app.command()
+def studio(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind address (default localhost only)."),
+    port: int = typer.Option(8765, "--port", "-p", help="Port for AirBit Local Web Studio."),
+    workdir: str = typer.Option(".", "--workdir", "-w", help="Workspace directory scanned for checkpoints."),
+) -> None:
+    """Launch the Phase 5 Local Web Studio dashboard (FastAPI + live VRAM/loss charts + chat)."""
+    try:
+        import uvicorn
+
+        from airbit.studio import create_studio_app
+    except ImportError as exc:
+        console.print(
+            '[bold red]AirBit Studio requires FastAPI and Uvicorn.[/bold red]\n'
+            'Install with: [cyan]pip install "airbit[studio]"[/cyan]'
+        )
+        raise typer.Exit(code=1) from exc
+
+    app_instance = create_studio_app(workdir=workdir)
+    console.print(f"[bold green]Launching AirBit Studio[/bold green] at [cyan]http://{host}:{port}[/cyan]")
+    uvicorn.run(app_instance, host=host, port=port, log_level="info")
 
 
 if __name__ == "__main__":

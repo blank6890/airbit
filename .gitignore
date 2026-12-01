@@ -16,6 +16,10 @@ build/
 .mypy_cache/
 .coverage
 htmlcov/
+*.so
+*.pyd
+*.dylib
+airbit/runtime/_build/
 
 # Model weights, datasets & run outputs
 runs/

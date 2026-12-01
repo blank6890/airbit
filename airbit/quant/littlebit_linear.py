@@ -53,6 +53,7 @@ class LittleBitLinear(nn.Module):
         smooth_tau: float = 1.0,
         dtype: torch.dtype = torch.float32,
         device: torch.device | str | None = None,
+        runtime_backend: str | None = None,
     ) -> None:
         super().__init__()
         self.in_features = in_features
@@ -60,6 +61,7 @@ class LittleBitLinear(nn.Module):
         self.rank = rank
         self.smooth_tau = smooth_tau
         self.is_packed = False
+        self.runtime_backend = runtime_backend
 
         factory = {"device": device, "dtype": dtype}
         self.u_latent: nn.Parameter | None = nn.Parameter(torch.empty((out_features, rank), **factory))
@@ -178,12 +180,25 @@ class LittleBitLinear(nn.Module):
 
         if self.is_packed:
             assert self.u_packed is not None and self.v_packed is not None
-            b_v = unpack_binary_matrix(self.v_packed, self.rank, dtype=compute_dtype)
-            b_u = unpack_binary_matrix(self.u_packed, self.rank, dtype=compute_dtype)
-        else:
-            assert self.u_latent is not None and self.v_latent is not None
-            b_v = SmoothSignSTE.apply(self.v_latent, self.smooth_tau)
-            b_u = SmoothSignSTE.apply(self.u_latent, self.smooth_tau)
+            from airbit.runtime import packed_littlebit_forward
+
+            effective_backend = "torch" if (torch.is_grad_enabled() and x.requires_grad) else self.runtime_backend
+            out = packed_littlebit_forward(
+                x_in,
+                v_packed=self.v_packed,
+                u_packed=self.u_packed,
+                s_v_row=self.s_v_row,
+                s_lat=self.s_lat,
+                s_u_row=self.s_u_row,
+                rank=self.rank,
+                bias=self.bias,
+                backend=effective_backend,
+            )
+            return out.to(orig_dtype)
+
+        assert self.u_latent is not None and self.v_latent is not None
+        b_v = SmoothSignSTE.apply(self.v_latent, self.smooth_tau)
+        b_u = SmoothSignSTE.apply(self.u_latent, self.smooth_tau)
 
         # Two-step factorized matmul: never materializes dense (out_features x in_features)
         x_scaled = x_in * self.s_v_row

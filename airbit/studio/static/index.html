@@ -1,0 +1,983 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AirBit Studio — Sub-1-Bit LLM Compression & Distillation</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #111827;
+      --panel-2: #161f33;
+      --border: #24304a;
+      --text: #e5edf8;
+      --muted: #8ea0bd;
+      --accent: #38bdf8;
+      --accent-2: #a78bfa;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 22px;
+      background: #0e1422;
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: 0.3px;
+    }
+    .brand-badge {
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      color: #06101d;
+      padding: 3px 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 800;
+      text-transform: uppercase;
+    }
+    .telemetry-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      font-size: 12px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-family: var(--mono);
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--green);
+      display: inline-block;
+    }
+    .dot.warn { background: var(--amber); }
+    nav.tabs {
+      display: flex;
+      gap: 8px;
+      padding: 12px 22px 0;
+      border-bottom: 1px solid var(--border);
+      background: #0d1320;
+    }
+    nav.tabs button {
+      background: transparent;
+      border: none;
+      border-bottom: 2px solid transparent;
+      color: var(--muted);
+      padding: 10px 16px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    nav.tabs button.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+    }
+    main {
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 20px 22px 48px;
+    }
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+      gap: 16px;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+      margin-bottom: 16px;
+    }
+    .card h2 {
+      margin: 0 0 12px;
+      font-size: 15px;
+      font-weight: 700;
+      color: #f3f7ff;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .stat-box {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .stat-label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; }
+    .stat-value { font-size: 18px; font-weight: 700; font-family: var(--mono); margin-top: 4px; }
+    .stat-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    label {
+      display: block;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    input[type="text"], input[type="number"], select, textarea {
+      width: 100%;
+      background: #0a101c;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-family: var(--mono);
+      font-size: 13px;
+    }
+    textarea { font-family: var(--sans); resize: vertical; }
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 10px 12px;
+      margin-bottom: 12px;
+    }
+    .checkbox-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      margin: 8px 0 12px;
+    }
+    .checkbox-row label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--text);
+      cursor: pointer;
+      margin: 0;
+    }
+    .btn {
+      background: linear-gradient(135deg, #0ea5e9, #6366f1);
+      color: white;
+      border: none;
+      border-radius: 8px;
+      padding: 9px 16px;
+      font-weight: 600;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn.secondary {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    .btn.danger {
+      background: #3b1720;
+      border: 1px solid #7f1d1d;
+      color: #fecaca;
+    }
+    .stage-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 14px;
+    }
+    .stage-pills button {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      border-radius: 8px;
+      padding: 6px 12px;
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .stage-pills button.active {
+      background: rgba(56, 189, 248, 0.16);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .stage-form { display: none; }
+    .stage-form.active { display: block; }
+    canvas.chart {
+      width: 100%;
+      height: 220px;
+      background: #080d16;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      display: block;
+    }
+    .log-box {
+      background: #070b12;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: #b7c8e6;
+      max-height: 210px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+    }
+    .job-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--panel-2);
+      margin-bottom: 8px;
+      cursor: pointer;
+    }
+    .job-row.selected { border-color: var(--accent); }
+    .badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-family: var(--mono);
+      font-weight: 700;
+    }
+    .badge.running { background: rgba(56, 189, 248, 0.18); color: var(--accent); }
+    .badge.completed { background: rgba(52, 211, 153, 0.18); color: var(--green); }
+    .badge.failed { background: rgba(248, 113, 113, 0.18); color: var(--red); }
+    .badge.queued { background: rgba(251, 191, 36, 0.18); color: var(--amber); }
+    .chat-reply {
+      background: #090f1a;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      min-height: 150px;
+      white-space: pre-wrap;
+      font-size: 14px;
+    }
+    .chat-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 8px;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      font-family: var(--mono);
+    }
+    th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>AirBit Studio</span>
+      <span class="brand-badge" id="verBadge">v0.2</span>
+    </div>
+    <div class="telemetry-strip">
+      <span class="pill"><span class="dot" id="hwDot"></span><span id="hwPill">Detecting hardware...</span></span>
+      <span class="pill" id="ramPill">RAM: --</span>
+      <span class="pill" id="vramPill">VRAM: --</span>
+      <span class="pill" id="isaPill">SIMD: --</span>
+      <select id="backendSelect" style="width:auto; padding:4px 8px; font-size:12px;" title="Runtime kernel backend">
+        <option value="auto">Backend: auto</option>
+        <option value="cpu">Backend: cpu (SIMD)</option>
+        <option value="cpu_vnni">Backend: cpu_vnni (INT8)</option>
+        <option value="triton">Backend: triton (CUDA)</option>
+        <option value="torch">Backend: torch</option>
+      </select>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="active" data-tab="overview">Overview & Planner</button>
+    <button data-tab="pipeline">Pipeline & Live Charts</button>
+    <button data-tab="chat">Side-by-Side Chat</button>
+  </nav>
+
+  <main>
+    <!-- TAB 1: OVERVIEW & PLANNER -->
+    <section id="tab-overview" class="tab-pane active">
+      <div class="grid-3" style="margin-bottom:16px;">
+        <div class="stat-box">
+          <div class="stat-label">Accelerator / CPU</div>
+          <div class="stat-value" id="statAccel">--</div>
+          <div class="stat-sub" id="statCpuSub">--</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Process RSS / Host RAM</div>
+          <div class="stat-value" id="statRam">--</div>
+          <div class="stat-sub" id="statRamSub">--</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Packed Inference Runtime</div>
+          <div class="stat-value" id="statRuntime">--</div>
+          <div class="stat-sub" id="statRuntimeSub">--</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Free Disk</div>
+          <div class="stat-value" id="statDisk">--</div>
+          <div class="stat-sub" id="statWorkdir">--</div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>Budget Planner (Zero-RAM Inspection)</h2>
+          <div class="form-grid">
+            <div>
+              <label>HF Model ID or Local Path</label>
+              <input type="text" id="inspectModelId" placeholder="google/gemma-2-2b-it or ./path" />
+            </div>
+            <div>
+              <label>Target BPW</label>
+              <input type="number" id="inspectBpw" value="0.5" step="0.05" min="0.1" max="2.0" />
+            </div>
+          </div>
+          <button class="btn" id="inspectBtn">Estimate Memory & Disk Budget</button>
+          <div id="inspectOut" style="margin-top:12px;"></div>
+        </div>
+
+        <div class="card">
+          <h2>Native Kernel Micro-Benchmark</h2>
+          <div class="form-grid">
+            <div><label>In Features</label><input type="number" id="kbIn" value="2048" /></div>
+            <div><label>Out Features</label><input type="number" id="kbOut" value="2048" /></div>
+            <div><label>Latent Rank</label><input type="number" id="kbRank" value="512" /></div>
+            <div><label>Batch Tokens (M)</label><input type="number" id="kbM" value="1" /></div>
+          </div>
+          <button class="btn" id="kbBtn">Benchmark SIMD vs PyTorch</button>
+          <div id="kbOut" style="margin-top:12px;"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>
+          <span>Discovered Workspace Checkpoints</span>
+          <button class="btn secondary" id="refreshCkptBtn" style="padding:5px 10px; font-size:12px;">Refresh</button>
+        </h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Name</th><th>Kind</th><th>Family</th><th>BPW</th><th>Path</th></tr>
+            </thead>
+            <tbody id="ckptTableBody">
+              <tr><td colspan="5" style="color:var(--muted);">Scanning workspace...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: PIPELINE & LIVE CHARTS -->
+    <section id="tab-pipeline" class="tab-pane">
+      <div class="card">
+        <h2>Launch AirBit Pipeline Stage</h2>
+        <div class="stage-pills" id="stagePills">
+          <button class="active" data-stage="convert">1-2. Convert</button>
+          <button data-stage="distill">3a. Distill</button>
+          <button data-stage="cache-logits">3b. Cache Logits</button>
+          <button data-stage="qat">4. Offline QAT</button>
+          <button data-stage="pack">5. Bit-Pack</button>
+          <button data-stage="bench">Benchmark</button>
+        </div>
+
+        <form class="stage-form active" id="form-convert">
+          <div class="form-grid">
+            <div><label>Model ID / Path</label><input type="text" name="model_id" required placeholder="google/gemma-2-2b-it" /></div>
+            <div><label>Output Dir</label><input type="text" name="output_dir" required value="./runs/stage2_convert" /></div>
+            <div><label>Target BPW</label><input type="number" name="target_bpw" value="0.5" step="0.05" /></div>
+            <div><label>ITQ Iters</label><input type="number" name="itq_iters" value="50" /></div>
+            <div><label>Edge Layer Boost</label><input type="number" name="sensitive_layer_bpw_boost" value="0.0" step="0.05" /></div>
+            <div><label>Device</label><input type="text" name="device" value="auto" /></div>
+          </div>
+          <div class="checkbox-row">
+            <label><input type="checkbox" name="use_itq" checked /> Enable Joint-ITQ Rotation</label>
+          </div>
+          <button class="btn" type="submit">Start Streaming Conversion</button>
+        </form>
+
+        <form class="stage-form" id="form-distill">
+          <div class="form-grid">
+            <div><label>Teacher Model ID / Path</label><input type="text" name="teacher_model_id" required /></div>
+            <div><label>Student Dir</label><input type="text" name="student_dir" required value="./runs/stage2_convert" /></div>
+            <div><label>Output Dir</label><input type="text" name="output_dir" required value="./runs/stage3a_distill" /></div>
+            <div><label>Dataset (optional)</label><input type="text" name="dataset_path" placeholder="Optional .txt / .jsonl" /></div>
+            <div><label>Num Samples</label><input type="number" name="num_samples" value="32" /></div>
+            <div><label>Seq Len</label><input type="number" name="seq_len" value="128" /></div>
+            <div><label>Epochs / Block</label><input type="number" name="epochs_per_block" value="2" /></div>
+            <div><label>Learning Rate</label><input type="number" name="lr" value="0.002" step="0.0005" /></div>
+          </div>
+          <button class="btn" type="submit">Start Block-Wise Distillation</button>
+        </form>
+
+        <form class="stage-form" id="form-cache-logits">
+          <div class="form-grid">
+            <div><label>Teacher Model ID / Path</label><input type="text" name="teacher_model_id" required /></div>
+            <div><label>Cache Output Dir</label><input type="text" name="output_dir" required value="./runs/stage3b_logits" /></div>
+            <div><label>Top-K Logits</label><input type="number" name="top_k" value="64" /></div>
+            <div><label>Num Samples</label><input type="number" name="num_samples" value="32" /></div>
+            <div><label>Seq Len</label><input type="number" name="seq_len" value="128" /></div>
+            <div><label>Shard Size</label><input type="number" name="shard_size" value="16" /></div>
+          </div>
+          <button class="btn" type="submit">Start Offline Logit Caching</button>
+        </form>
+
+        <form class="stage-form" id="form-qat">
+          <div class="form-grid">
+            <div><label>Student Dir</label><input type="text" name="student_dir" required value="./runs/stage3a_distill" /></div>
+            <div><label>Logit Cache Dir</label><input type="text" name="logit_cache_dir" required value="./runs/stage3b_logits" /></div>
+            <div><label>Output Dir</label><input type="text" name="output_dir" required value="./runs/stage4_qat" /></div>
+            <div><label>Max Steps</label><input type="number" name="max_steps" value="50" /></div>
+            <div><label>Learning Rate</label><input type="number" name="lr" value="0.0005" step="0.0001" /></div>
+            <div><label>Chunk Size</label><input type="number" name="chunk_size" value="128" /></div>
+          </div>
+          <div class="checkbox-row">
+            <label><input type="checkbox" name="cpu_offload_optimizer" /> CPU-Offloaded Optimizer (Phase 4c, 0 optimizer VRAM)</label>
+            <label><input type="checkbox" name="use_8bit_adam" /> 8-bit AdamW (CUDA)</label>
+            <label><input type="checkbox" name="gradient_checkpointing" checked /> Gradient Checkpointing</label>
+          </div>
+          <button class="btn" type="submit">Start End-to-End Offline QAT</button>
+        </form>
+
+        <form class="stage-form" id="form-pack">
+          <div class="form-grid">
+            <div><label>QAT Student Dir</label><input type="text" name="student_dir" required value="./runs/stage4_qat" /></div>
+            <div><label>Packed Output Dir</label><input type="text" name="output_dir" required value="./runs/stage5_packed" /></div>
+          </div>
+          <button class="btn" type="submit">Bit-Pack to uint8 Checkpoint</button>
+        </form>
+
+        <form class="stage-form" id="form-bench">
+          <div class="form-grid">
+            <div><label>Checkpoint Dir</label><input type="text" name="checkpoint_dir" required value="./runs/stage5_packed" /></div>
+            <div><label>Num Samples</label><input type="number" name="num_samples" value="8" /></div>
+            <div><label>Seq Len</label><input type="number" name="seq_len" value="128" /></div>
+            <div><label>Gen Tokens</label><input type="number" name="gen_tokens" value="32" /></div>
+            <div>
+              <label>Runtime Backend</label>
+              <select name="backend">
+                <option value="auto">auto</option>
+                <option value="cpu">cpu (SIMD)</option>
+                <option value="cpu_vnni">cpu_vnni (INT8)</option>
+                <option value="triton">triton</option>
+                <option value="torch">torch</option>
+              </select>
+            </div>
+          </div>
+          <button class="btn" type="submit">Run Benchmark</button>
+        </form>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2><span>Loss / Reconstruction Error Curve</span><span id="lossLegend" style="font-size:11px; color:var(--muted); font-family:var(--mono);">--</span></h2>
+          <canvas id="lossChart" class="chart" width="600" height="220"></canvas>
+        </div>
+        <div class="card">
+          <h2><span>Live RAM RSS & CUDA VRAM (MB)</span><span id="memLegend" style="font-size:11px; color:var(--muted); font-family:var(--mono);">--</span></h2>
+          <canvas id="memChart" class="chart" width="600" height="220"></canvas>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>Jobs</h2>
+          <div id="jobList" style="color:var(--muted);">No jobs launched yet.</div>
+        </div>
+        <div class="card">
+          <h2>Selected Job Logs & Summary</h2>
+          <div id="jobLogs" class="log-box">Select or start a job to stream telemetry...</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: SIDE-BY-SIDE CHAT -->
+    <section id="tab-chat" class="tab-pane">
+      <div class="card">
+        <h2>
+          <span>Interactive Side-by-Side Model Comparison</span>
+          <button class="btn danger" id="unloadChatBtn" style="padding:6px 12px; font-size:12px;">Unload Cached Models</button>
+        </h2>
+        <div class="form-grid">
+          <div><label>Model A (e.g. AirBit Packed)</label><input type="text" id="chatModelA" placeholder="./runs/stage5_packed" /></div>
+          <div>
+            <label>Backend A</label>
+            <select id="chatBackendA">
+              <option value="auto">auto</option>
+              <option value="cpu">cpu (SIMD)</option>
+              <option value="cpu_vnni">cpu_vnni (INT8)</option>
+              <option value="triton">triton</option>
+              <option value="torch">torch</option>
+            </select>
+          </div>
+          <div><label>Model B (optional, e.g. FP16 Teacher)</label><input type="text" id="chatModelB" placeholder="Optional comparison checkpoint" /></div>
+          <div>
+            <label>Backend B</label>
+            <select id="chatBackendB">
+              <option value="auto">auto</option>
+              <option value="cpu">cpu (SIMD)</option>
+              <option value="cpu_vnni">cpu_vnni (INT8)</option>
+              <option value="triton">triton</option>
+              <option value="torch">torch</option>
+            </select>
+          </div>
+          <div><label>Max New Tokens</label><input type="number" id="chatMaxTokens" value="64" /></div>
+          <div><label>Temperature (0 = greedy)</label><input type="number" id="chatTemp" value="0.7" step="0.1" /></div>
+        </div>
+        <div style="margin-bottom:10px;">
+          <label>Prompt</label>
+          <textarea id="chatPrompt" rows="3" placeholder="Ask both models the same question to compare quality, speed, and footprint..."></textarea>
+        </div>
+        <button class="btn" id="chatSendBtn">Generate Comparison</button>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>Model A Output</h2>
+          <div class="chat-meta" id="chatMetaA">Waiting for prompt...</div>
+          <div class="chat-reply" id="chatReplyA"></div>
+        </div>
+        <div class="card">
+          <h2>Model B Output</h2>
+          <div class="chat-meta" id="chatMetaB">Optional comparison slot</div>
+          <div class="chat-reply" id="chatReplyB"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const state = { selectedJobId: null, eventSource: null, jobs: [] };
+
+    // Tabs
+    document.querySelectorAll("nav.tabs button").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("nav.tabs button").forEach(b => b.classList.remove("active"));
+        document.querySelectorAll(".tab-pane").forEach(p => p.classList.remove("active"));
+        btn.classList.add("active");
+        document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+      });
+    });
+
+    // Stage form switching
+    document.querySelectorAll("#stagePills button").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#stagePills button").forEach(b => b.classList.remove("active"));
+        document.querySelectorAll(".stage-form").forEach(f => f.classList.remove("active"));
+        btn.classList.add("active");
+        document.getElementById("form-" + btn.dataset.stage).classList.add("active");
+      });
+    });
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, {
+        headers: { "Content-Type": "application/json" },
+        ...opts,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || res.statusText);
+      return data;
+    }
+
+    async function refreshSystem() {
+      try {
+        const s = await api("/api/system");
+        document.getElementById("verBadge").textContent = "v" + s.version;
+        const hw = s.hardware;
+        const mem = s.memory;
+        const rt = s.runtime;
+        const accel = hw.cuda_available
+          ? `${hw.cuda_device_name} (${hw.cuda_vram_total_gb.toFixed(1)} GB)`
+          : `${hw.cpu_cores_physical}P/${hw.cpu_cores_logical}L CPU`;
+        document.getElementById("hwPill").textContent = accel;
+        document.getElementById("ramPill").textContent = `RAM: ${mem.ram_used_gb}/${mem.ram_total_gb} GB (RSS ${mem.process_rss_mb} MB)`;
+        document.getElementById("vramPill").textContent = mem.cuda_available
+          ? `VRAM: ${mem.cuda_alloc_mb} MB (peak ${mem.cuda_peak_mb} MB)`
+          : "VRAM: CPU mode";
+        const simdIsa = rt.cpu_simd && rt.cpu_simd.available
+          ? `${rt.cpu_simd.active_exact_isa}${rt.cpu_simd.has_avx_vnni ? "+VNNI" : ""}`
+          : "not built";
+        document.getElementById("isaPill").textContent = rt.triton.available
+          ? `Triton + ${simdIsa}`
+          : `SIMD: ${simdIsa}`;
+        document.getElementById("backendSelect").value = rt.default_backend;
+
+        document.getElementById("statAccel").textContent = hw.cuda_available ? hw.cuda_device_name : "CPU / Edge";
+        document.getElementById("statCpuSub").textContent = `${hw.cpu_model} (${(hw.simd_flags || []).join(", ")})`;
+        document.getElementById("statRam").textContent = `${mem.process_rss_mb} MB RSS`;
+        document.getElementById("statRamSub").textContent = `${mem.ram_used_gb} / ${mem.ram_total_gb} GB host RAM (${mem.ram_percent}%)`;
+        document.getElementById("statRuntime").textContent = rt.recommended_backend.toUpperCase();
+        document.getElementById("statRuntimeSub").textContent = `Default: ${rt.default_backend} | CPU SIMD: ${simdIsa}`;
+        document.getElementById("statDisk").textContent = `${hw.disk_free_gb.toFixed(1)} GB`;
+        document.getElementById("statWorkdir").textContent = s.workdir;
+      } catch (err) {
+        console.error(err);
+      }
+    }
+
+    document.getElementById("backendSelect").addEventListener("change", async (e) => {
+      try {
+        await api("/api/runtime/backend", {
+          method: "POST",
+          body: JSON.stringify({ backend: e.target.value }),
+        });
+        refreshSystem();
+      } catch (err) {
+        alert(err.message);
+      }
+    });
+
+    async function refreshCheckpoints() {
+      try {
+        const res = await api("/api/checkpoints");
+        const tbody = document.getElementById("ckptTableBody");
+        if (!res.checkpoints.length) {
+          tbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted);">No local checkpoints found under workspace yet.</td></tr>';
+          return;
+        }
+        tbody.innerHTML = res.checkpoints.map(c => `
+          <tr>
+            <td>${c.name}</td>
+            <td><span class="badge completed">${c.kind}</span></td>
+            <td>${c.family || "-"}</td>
+            <td>${c.target_bpw ?? "-"}</td>
+            <td style="color:var(--muted);">${c.path}</td>
+          </tr>
+        `).join("");
+      } catch (err) {
+        console.error(err);
+      }
+    }
+
+    document.getElementById("refreshCkptBtn").addEventListener("click", refreshCheckpoints);
+
+    document.getElementById("inspectBtn").addEventListener("click", async () => {
+      const out = document.getElementById("inspectOut");
+      const model_id = document.getElementById("inspectModelId").value.trim();
+      const bpw = parseFloat(document.getElementById("inspectBpw").value);
+      if (!model_id) return;
+      out.innerHTML = '<div style="color:var(--muted);">Inspecting safetensors headers...</div>';
+      try {
+        const d = await api("/api/inspect", {
+          method: "POST",
+          body: JSON.stringify({ model_id, bpw }),
+        });
+        const b = d.budget;
+        out.innerHTML = `
+          <div class="log-box">Family: ${d.family} (${d.num_layers} layers, ${(d.total_params / 1e9).toFixed(2)}B params)
+FP16 Teacher: ${b.fp16_teacher_gb.toFixed(2)} GB | 1 Streamed Layer: ${b.single_layer_fp16_gb.toFixed(2)} GB
+Est. Packed Output (${b.target_bpw} BPW): ${b.packed_output_gb.toFixed(2)} GB
+Stage 2 Convert Peak: ${b.stage2_peak_mem_gb.toFixed(2)} GB | Stage 3a Blockwise Peak: ${b.stage3a_blockwise_peak_mem_gb.toFixed(2)} GB
+Stage 4 Full-GPU QAT: ${b.stage4_qat_full_gpu_mem_gb.toFixed(2)} GB VRAM
+Stage 4 CPU-Offload QAT: ${b.stage4_qat_cpu_offload_gpu_mem_gb.toFixed(2)} GB VRAM + ${b.stage4_qat_cpu_offload_ram_gb.toFixed(1)} GB RAM
+Strategy: ${b.recommended_qat_strategy}</div>`;
+      } catch (err) {
+        out.innerHTML = `<div style="color:var(--red);">${err.message}</div>`;
+      }
+    });
+
+    document.getElementById("kbBtn").addEventListener("click", async () => {
+      const out = document.getElementById("kbOut");
+      out.innerHTML = '<div style="color:var(--muted);">Running kernel micro-benchmark...</div>';
+      try {
+        const d = await api("/api/runtime/bench-kernel", {
+          method: "POST",
+          body: JSON.stringify({
+            in_features: parseInt(document.getElementById("kbIn").value, 10),
+            out_features: parseInt(document.getElementById("kbOut").value, 10),
+            rank: parseInt(document.getElementById("kbRank").value, 10),
+            batch_tokens: parseInt(document.getElementById("kbM").value, 10),
+            iters: 20,
+          }),
+        });
+        let lines = [
+          `Shape: M=${d.shape.M}, in=${d.shape.in}, out=${d.shape.out}, rank=${d.shape.rank}`,
+          `PyTorch Unpack: ${d.torch_ms} ms`,
+        ];
+        if (d.native_available) {
+          lines.push(`Native C++20 SIMD (${d.simd_info.active_exact_isa}): ${d.simd_ms} ms (${d.speedup_vs_torch}x faster, rel_err=${(d.rel_err || 0).toExponential(2)})`);
+          if (d.vnni_ms !== undefined) {
+            lines.push(`Native AVX-VNNI INT8: ${d.vnni_ms} ms (${d.vnni_speedup_vs_torch}x faster, rel_err=${d.vnni_rel_err})`);
+          }
+        } else {
+          lines.push("Native C++20 SIMD kernel unavailable (install pybind11 + g++/clang++).");
+        }
+        out.innerHTML = `<div class="log-box">${lines.join("\n")}</div>`;
+        refreshSystem();
+      } catch (err) {
+        out.innerHTML = `<div style="color:var(--red);">${err.message}</div>`;
+      }
+    });
+
+    // Multi-series lightweight canvas chart renderer (zero external deps)
+    function drawLineChart(canvasId, seriesList) {
+      const canvas = document.getElementById(canvasId);
+      const ctx = canvas.getContext("2d");
+      const W = canvas.width, H = canvas.height;
+      ctx.clearRect(0, 0, W, H);
+      const pad = { l: 52, r: 16, t: 18, b: 28 };
+      const plotW = W - pad.l - pad.r;
+      const plotH = H - pad.t - pad.b;
+
+      const allVals = [];
+      let maxLen = 0;
+      for (const s of seriesList) {
+        maxLen = Math.max(maxLen, s.values.length);
+        for (const v of s.values) if (Number.isFinite(v)) allVals.push(v);
+      }
+      if (!allVals.length) {
+        ctx.fillStyle = "#64748b";
+        ctx.font = "12px monospace";
+        ctx.fillText("Waiting for telemetry points...", pad.l, H / 2);
+        return;
+      }
+
+      let minY = Math.min(...allVals);
+      let maxY = Math.max(...allVals);
+      if (Math.abs(maxY - minY) < 1e-6) { minY -= 0.5; maxY += 0.5; }
+      const yMargin = (maxY - minY) * 0.08;
+      minY -= yMargin; maxY += yMargin;
+
+      // Grid lines
+      ctx.strokeStyle = "#1e293b";
+      ctx.lineWidth = 1;
+      ctx.fillStyle = "#8ea0bd";
+      ctx.font = "11px monospace";
+      for (let i = 0; i <= 4; i++) {
+        const y = pad.t + (plotH * i) / 4;
+        const val = maxY - ((maxY - minY) * i) / 4;
+        ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W - pad.r, y); ctx.stroke();
+        ctx.fillText(val >= 100 ? val.toFixed(0) : val.toFixed(3), 6, y + 4);
+      }
+
+      for (const s of seriesList) {
+        if (!s.values.length) continue;
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        s.values.forEach((v, idx) => {
+          const x = pad.l + (maxLen <= 1 ? plotW / 2 : (plotW * idx) / (maxLen - 1));
+          const y = pad.t + plotH - ((v - minY) / (maxY - minY)) * plotH;
+          if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+        if (s.values.length <= 40) {
+          ctx.fillStyle = s.color;
+          s.values.forEach((v, idx) => {
+            const x = pad.l + (maxLen <= 1 ? plotW / 2 : (plotW * idx) / (maxLen - 1));
+            const y = pad.t + plotH - ((v - minY) / (maxY - minY)) * plotH;
+            ctx.beginPath(); ctx.arc(x, y, 2.5, 0, Math.PI * 2); ctx.fill();
+          });
+        }
+      }
+    }
+
+    function renderJobDetail(job) {
+      if (!job) return;
+      const logs = [...(job.logs || [])];
+      if (job.summary) logs.push("\nSummary: " + JSON.stringify(job.summary, null, 2));
+      if (job.error) logs.push("\nError: " + job.error);
+      const logEl = document.getElementById("jobLogs");
+      logEl.textContent = logs.join("\n");
+      logEl.scrollTop = logEl.scrollHeight;
+
+      const mh = job.metrics_history || [];
+      const series = [];
+      if (job.stage === "convert") {
+        series.push({ name: "Before ITQ", color: "#fbbf24", values: mh.map(p => p.mean_rel_err_before_itq) });
+        series.push({ name: "After ITQ", color: "#34d399", values: mh.map(p => p.mean_rel_err_after_itq) });
+        document.getElementById("lossLegend").textContent = "amber=before_itq | green=after_itq";
+      } else if (job.stage === "distill") {
+        series.push({ name: "Loss Before", color: "#f87171", values: mh.map(p => p.loss_before) });
+        series.push({ name: "Loss After", color: "#34d399", values: mh.map(p => p.loss_after) });
+        document.getElementById("lossLegend").textContent = "red=loss_before | green=loss_after";
+      } else if (job.stage === "qat") {
+        series.push({ name: "Total", color: "#38bdf8", values: mh.map(p => p.loss) });
+        series.push({ name: "KL", color: "#a78bfa", values: mh.map(p => p.kl_loss) });
+        series.push({ name: "CE", color: "#fbbf24", values: mh.map(p => p.ce_loss) });
+        document.getElementById("lossLegend").textContent = "blue=total | purple=kl | amber=ce";
+      } else {
+        const key = mh.length ? Object.keys(mh[0]).find(k => k !== "x" && k !== "ts" && typeof mh[0][k] === "number") : null;
+        if (key) {
+          series.push({ name: key, color: "#38bdf8", values: mh.map(p => p[key]) });
+          document.getElementById("lossLegend").textContent = key;
+        }
+      }
+      drawLineChart("lossChart", series);
+
+      const mem = job.memory_history || [];
+      const memSeries = [
+        { name: "RSS MB", color: "#38bdf8", values: mem.map(m => m.process_rss_mb) },
+      ];
+      if (mem.some(m => m.cuda_alloc_mb > 0)) {
+        memSeries.push({ name: "CUDA Alloc MB", color: "#a78bfa", values: mem.map(m => m.cuda_alloc_mb) });
+        memSeries.push({ name: "CUDA Peak MB", color: "#fbbf24", values: mem.map(m => m.cuda_peak_mb) });
+        document.getElementById("memLegend").textContent = "blue=RSS | purple=CUDA | amber=Peak";
+      } else {
+        document.getElementById("memLegend").textContent = "blue=Process RSS (MB)";
+      }
+      drawLineChart("memChart", memSeries);
+    }
+
+    function selectJob(jobId) {
+      state.selectedJobId = jobId;
+      if (state.eventSource) {
+        state.eventSource.close();
+        state.eventSource = null;
+      }
+      const es = new EventSource(`/api/jobs/${jobId}/events`);
+      state.eventSource = es;
+      es.onmessage = (ev) => {
+        const job = JSON.parse(ev.data);
+        renderJobDetail(job);
+        refreshJobs();
+        if (job.status === "completed" || job.status === "failed") {
+          es.close();
+          refreshCheckpoints();
+        }
+      };
+      refreshJobs();
+    }
+
+    async function refreshJobs() {
+      try {
+        const data = await api("/api/jobs");
+        state.jobs = data.jobs || [];
+        const listEl = document.getElementById("jobList");
+        if (!state.jobs.length) {
+          listEl.innerHTML = '<div style="color:var(--muted);">No jobs launched yet.</div>';
+          return;
+        }
+        listEl.innerHTML = state.jobs.map(j => `
+          <div class="job-row ${j.job_id === state.selectedJobId ? "selected" : ""}" onclick="selectJob('${j.job_id}')">
+            <div>
+              <div style="font-family:var(--mono); font-weight:700;">${j.job_id}</div>
+              <div style="font-size:12px; color:var(--muted);">stage=${j.stage} | progress=${j.progress}/${j.total || "?"}</div>
+            </div>
+            <span class="badge ${j.status}">${j.status}</span>
+          </div>
+        `).join("");
+      } catch (err) {
+        console.error(err);
+      }
+    }
+
+    // Bind pipeline forms
+    ["convert", "distill", "cache-logits", "qat", "pack", "bench"].forEach(stage => {
+      const form = document.getElementById("form-" + stage);
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const payload = {};
+        for (const el of form.elements) {
+          if (!el.name) continue;
+          if (el.type === "checkbox") payload[el.name] = el.checked;
+          else if (el.type === "number") payload[el.name] = Number(el.value);
+          else if (el.value.trim() !== "") payload[el.name] = el.value.trim();
+        }
+        try {
+          const job = await api(`/api/jobs/${stage}`, {
+            method: "POST",
+            body: JSON.stringify(payload),
+          });
+          selectJob(job.job_id);
+        } catch (err) {
+          alert(err.message);
+        }
+      });
+    });
+
+    // Side-by-side chat comparison
+    document.getElementById("chatSendBtn").addEventListener("click", async () => {
+      const btn = document.getElementById("chatSendBtn");
+      const prompt = document.getElementById("chatPrompt").value.trim();
+      const model_a = document.getElementById("chatModelA").value.trim();
+      const model_b = document.getElementById("chatModelB").value.trim();
+      if (!prompt || !model_a) {
+        alert("Please provide both a prompt and Model A checkpoint path.");
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = "Generating...";
+      try {
+        const res = await api("/api/chat/compare", {
+          method: "POST",
+          body: JSON.stringify({
+            prompt,
+            model_a,
+            model_b: model_b || null,
+            max_new_tokens: parseInt(document.getElementById("chatMaxTokens").value, 10),
+            temperature: parseFloat(document.getElementById("chatTemp").value),
+            backend_a: document.getElementById("chatBackendA").value,
+            backend_b: document.getElementById("chatBackendB").value,
+          }),
+        });
+        const a = res.model_a;
+        document.getElementById("chatMetaA").textContent =
+          `${a.mode} | backend=${a.backend} | ${a.weight_mb} MB | ${a.tok_per_sec} tok/s | ${a.latency_ms} ms`;
+        document.getElementById("chatReplyA").textContent = a.reply;
+
+        if (res.model_b) {
+          const b = res.model_b;
+          const ratio = b.weight_mb > 0 && a.weight_mb > 0 ? ` | ratio=${(b.weight_mb / a.weight_mb).toFixed(2)}x` : "";
+          document.getElementById("chatMetaB").textContent =
+            `${b.mode} | backend=${b.backend} | ${b.weight_mb} MB | ${b.tok_per_sec} tok/s | ${b.latency_ms} ms${ratio}`;
+          document.getElementById("chatReplyB").textContent = b.reply;
+        } else {
+          document.getElementById("chatMetaB").textContent = "No Model B selected";
+          document.getElementById("chatReplyB").textContent = "";
+        }
+        refreshSystem();
+      } catch (err) {
+        alert(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Generate Comparison";
+      }
+    });
+
+    document.getElementById("unloadChatBtn").addEventListener("click", async () => {
+      const res = await api("/api/chat/unload", { method: "POST" });
+      alert(`Unloaded ${res.evicted_models} cached model(s).`);
+      refreshSystem();
+    });
+
+    refreshSystem();
+    refreshCheckpoints();
+    refreshJobs();
+    setInterval(refreshSystem, 2500);
+  </script>
+</body>
+</html>
