@@ -1,0 +1,37 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Model weights, datasets & run outputs
+runs/
+checkpoints/
+models/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.gguf
+*.airbit_kd.zst
+airbit_job_state.json
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.tmp

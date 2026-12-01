@@ -1,0 +1,55 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "airbit"
+version = "0.1.0"
+description = "Low-VRAM streaming sub-1-bit LLM compression and distillation (AirLLM streaming + LittleBit-2 latent factorization)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "torch>=2.4.0",
+    "transformers>=4.49.0",
+    "safetensors>=0.4.5",
+    "accelerate>=1.0.0",
+    "typer>=0.12.0",
+    "rich>=13.7.0",
+    "numpy>=1.26.0",
+    "psutil>=6.0.0",
+    "zstandard>=0.23.0",
+    "huggingface-hub>=0.26.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+]
+cuda = [
+    "bitsandbytes>=0.45.0",
+    "datasets>=3.0.0",
+]
+
+[project.scripts]
+airbit = "airbit.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["airbit"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["airbit"]
+

@@ -1,0 +1,223 @@
+"""Stage 3a: Streaming 1-block-at-a-time local MSE + cosine activation distillation."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from safetensors.torch import load_file
+
+from airbit.core.checkpoint import JobState
+from airbit.core.config import DistillConfig
+from airbit.core.hardware import resolve_device, resolve_dtype
+from airbit.io.logit_cache import _build_causal_mask, run_decoder_layer_forward
+from airbit.io.model_io import _copy_hf_metadata_files, _get_nested_attr, _set_nested_attr
+from airbit.io.streamer import SafetensorsLayerStreamer, evict_memory
+from airbit.quant.littlebit_linear import LittleBitLinear
+from airbit.quant.packer import save_layer_safetensors
+
+
+def _build_student_block(
+    adapter: Any,
+    layer_idx: int,
+    ranks: dict[str, int],
+    layer_file: Path,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> nn.Module:
+    layer = adapter.build_decoder_layer(layer_idx)
+    for suffix, rank in ranks.items():
+        orig = _get_nested_attr(layer, suffix)
+        assert isinstance(orig, nn.Linear)
+        lb = LittleBitLinear(
+            in_features=orig.in_features,
+            out_features=orig.out_features,
+            rank=int(rank),
+            bias=orig.bias is not None,
+            dtype=dtype,
+        )
+        _set_nested_attr(layer, suffix, lb)
+
+    sd = load_file(str(layer_file), device="cpu")
+    layer.load_state_dict(sd, strict=False)
+    return layer.to(device=device, dtype=dtype)
+
+
+def _activation_distill_loss(
+    student_out: torch.Tensor,
+    teacher_out: torch.Tensor,
+    cosine_weight: float = 0.1,
+) -> torch.Tensor:
+    """Scale-invariant normalized MSE + optional cosine distance loss."""
+    s = student_out.float()
+    t = teacher_out.float()
+    denom = t.pow(2).mean().clamp_min(1e-6)
+    rel_mse = F.mse_loss(s, t) / denom
+    if cosine_weight > 0.0:
+        cos_loss = 1.0 - F.cosine_similarity(s.reshape(-1, s.shape[-1]), t.reshape(-1, t.shape[-1]), dim=-1).mean()
+        return rel_mse + cosine_weight * cos_loss
+    return rel_mse
+
+
+def run_blockwise_distillation(
+    cfg: DistillConfig,
+    token_sequences: torch.Tensor,
+    on_layer_done: Callable[[int, int, dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Stage 3a: Distill each LittleBit block sequentially against streamed FP16 teacher blocks.
+
+    Never holds both the teacher block and the student block in accelerator memory at once:
+      1. Stream teacher block i -> compute teacher outputs on CPU buffer -> evict teacher block i.
+      2. Load student block i -> optimize LittleBit params against teacher outputs -> propagate
+         student activations to layer i+1 -> save student block i -> evict student block i.
+    """
+    t0 = time.time()
+    torch.manual_seed(cfg.seed)
+
+    student_src = Path(cfg.student_dir).resolve()
+    out_dir = Path(cfg.output_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "layers").mkdir(parents=True, exist_ok=True)
+
+    dev = resolve_device(cfg.device)
+    dt = resolve_dtype(cfg.dtype, dev)
+
+    manifest = json.loads((student_src / "airbit_manifest.json").read_text(encoding="utf-8"))
+    _copy_hf_metadata_files(student_src, out_dir)
+    if (student_src / "aux_weights.safetensors").exists():
+        shutil.copy2(student_src / "aux_weights.safetensors", out_dir / "aux_weights.safetensors")
+
+    streamer = SafetensorsLayerStreamer(cfg.teacher_model_id)
+    adapter = streamer.adapter
+    job = JobState.load_or_create(out_dir, model_id=cfg.teacher_model_id, config=cfg.to_dict())
+
+    aux = streamer.load_aux_weights(device="cpu", dtype=dt)
+    embed_w = aux[adapter.embed_weight_name]
+    rotary_emb = adapter.build_rotary_emb()
+    if rotary_emb is not None:
+        rotary_emb = rotary_emb.to(device=dev)
+
+    seq_batch = token_sequences[: cfg.num_samples, : cfg.seq_len].long()
+    num_samples, seq_len = seq_batch.shape
+    position_ids_1 = torch.arange(seq_len, device=dev).unsqueeze(0)
+    causal_mask = _build_causal_mask(seq_len, dev, dt)
+
+    # Initial hidden states on CPU RAM
+    teacher_in_cpu = F.embedding(seq_batch, embed_w) * adapter.embedding_scale()
+    student_in_cpu = teacher_in_cpu.clone()
+    evict_memory(aux, embed_w)
+
+    layer_indices = sorted(int(k) for k in manifest["layer_ranks"].keys())
+    all_metrics: dict[str, Any] = {}
+
+    for layer_idx in layer_indices:
+        layer_t0 = time.time()
+        item_id = f"layer_{layer_idx:04d}"
+        ranks = manifest["layer_ranks"][str(layer_idx)]
+        src_layer_file = student_src / "layers" / f"{item_id}.safetensors"
+        dst_layer_file = out_dir / "layers" / f"{item_id}.safetensors"
+
+        # Step 1: Stream teacher layer i and record target hidden states
+        teacher_layer = streamer.load_decoder_layer(layer_idx, device=dev, dtype=dt)
+        teacher_layer.eval()
+        teacher_outs: list[torch.Tensor] = []
+        with torch.no_grad():
+            for b in range(0, num_samples, cfg.batch_size):
+                h_t = teacher_in_cpu[b : b + cfg.batch_size].to(device=dev, dtype=dt)
+                pos = position_ids_1.expand(h_t.shape[0], -1)
+                out_t = run_decoder_layer_forward(teacher_layer, h_t, pos, causal_mask, rotary_emb)
+                teacher_outs.append(out_t.cpu())
+        teacher_targets_cpu = torch.cat(teacher_outs, dim=0)
+        evict_memory(teacher_layer, teacher_outs)
+
+        # Step 2: Load student block i (from dst if resuming, else from src)
+        load_from = dst_layer_file if (job.is_item_done("blockwise_distill", item_id) and dst_layer_file.exists()) else src_layer_file
+        student_layer = _build_student_block(adapter, layer_idx, ranks, load_from, device=dev, dtype=dt)
+
+        if not (job.is_item_done("blockwise_distill", item_id) and dst_layer_file.exists()):
+            # Evaluate initial loss before block training
+            student_layer.eval()
+            init_losses: list[float] = []
+            with torch.no_grad():
+                for b in range(0, num_samples, cfg.batch_size):
+                    h_s = student_in_cpu[b : b + cfg.batch_size].to(device=dev, dtype=dt)
+                    t_y = teacher_targets_cpu[b : b + cfg.batch_size].to(device=dev, dtype=dt)
+                    pos = position_ids_1.expand(h_s.shape[0], -1)
+                    s_y = run_decoder_layer_forward(student_layer, h_s, pos, causal_mask, rotary_emb)
+                    init_losses.append(float(_activation_distill_loss(s_y, t_y, cfg.cosine_loss_weight).item()))
+            loss_before = sum(init_losses) / max(1, len(init_losses))
+
+            # Optimize student block parameters in float32 master precision or current dtype
+            student_layer.train()
+            optimizer = torch.optim.AdamW(
+                student_layer.parameters(),
+                lr=cfg.lr,
+                weight_decay=cfg.weight_decay,
+            )
+            last_epoch_losses: list[float] = []
+            for _epoch in range(cfg.epochs_per_block):
+                perm = torch.randperm(num_samples)
+                epoch_losses: list[float] = []
+                for b in range(0, num_samples, cfg.batch_size):
+                    idx = perm[b : b + cfg.batch_size]
+                    h_s = student_in_cpu[idx].to(device=dev, dtype=dt)
+                    t_y = teacher_targets_cpu[idx].to(device=dev, dtype=dt)
+                    pos = position_ids_1.expand(h_s.shape[0], -1)
+
+                    optimizer.zero_grad(set_to_none=True)
+                    s_y = run_decoder_layer_forward(student_layer, h_s, pos, causal_mask, rotary_emb)
+                    loss = _activation_distill_loss(s_y, t_y, cfg.cosine_loss_weight)
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(student_layer.parameters(), 1.0)
+                    optimizer.step()
+                    epoch_losses.append(float(loss.item()))
+                last_epoch_losses = epoch_losses
+
+            loss_after = sum(last_epoch_losses) / max(1, len(last_epoch_losses))
+            save_layer_safetensors(student_layer.state_dict(), dst_layer_file)
+            evict_memory(optimizer)
+
+            metrics = {
+                "loss_before": round(loss_before, 5),
+                "loss_after": round(loss_after, 5),
+                "elapsed_sec": round(time.time() - layer_t0, 2),
+            }
+            all_metrics[str(layer_idx)] = metrics
+            job.mark_item_done("blockwise_distill", item_id, metrics=metrics)
+        else:
+            metrics = job.stages["blockwise_distill"].metrics.get(item_id, {})
+            all_metrics[str(layer_idx)] = metrics
+
+        # Step 3: Propagate student activations forward for layer i+1
+        student_layer.eval()
+        next_student_outs: list[torch.Tensor] = []
+        with torch.no_grad():
+            for b in range(0, num_samples, cfg.batch_size):
+                h_s = student_in_cpu[b : b + cfg.batch_size].to(device=dev, dtype=dt)
+                pos = position_ids_1.expand(h_s.shape[0], -1)
+                s_y = run_decoder_layer_forward(student_layer, h_s, pos, causal_mask, rotary_emb)
+                next_student_outs.append(s_y.cpu())
+
+        teacher_in_cpu = teacher_targets_cpu
+        student_in_cpu = torch.cat(next_student_outs, dim=0)
+        evict_memory(student_layer, next_student_outs)
+
+        if on_layer_done:
+            on_layer_done(layer_idx, len(layer_indices), metrics)
+
+    manifest["distill_metrics"] = all_metrics
+    (out_dir / "airbit_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    summary = {
+        "layers_distilled": len(layer_indices),
+        "elapsed_sec": round(time.time() - t0, 2),
+        "output_dir": str(out_dir),
+    }
+    job.mark_stage_completed("blockwise_distill", summary=summary)
+    return summary
