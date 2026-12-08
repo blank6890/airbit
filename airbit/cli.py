@@ -198,6 +198,11 @@ def distill(
     batch_size: int = typer.Option(2, "--batch-size", help="Micro-batch size per block optimization step."),
     epochs: int = typer.Option(2, "--epochs", help="Optimization epochs per transformer block."),
     lr: float = typer.Option(2e-3, "--lr", help="Learning rate for block-wise distillation."),
+    block_delta_loss: bool = typer.Option(
+        True,
+        "--block-delta-loss/--no-block-delta-loss",
+        help="Measure loss on each block's residual update (off = legacy full-output loss).",
+    ),
     device: str = typer.Option("auto", "--device", help="Device: auto | cuda | cpu."),
     dtype: str = typer.Option("bfloat16", "--dtype", help="Compute dtype."),
 ) -> None:
@@ -213,6 +218,7 @@ def distill(
         batch_size=batch_size,
         epochs_per_block=epochs,
         lr=lr,
+        loss_on_block_delta=block_delta_loss,
         device=device,
         dtype=dtype,
     )
@@ -282,6 +288,11 @@ def qat(
     batch_size: int = typer.Option(1, "--batch-size", help="Micro-batch size."),
     grad_accum: int = typer.Option(4, "--grad-accum", help="Gradient accumulation steps."),
     chunk_size: int = typer.Option(128, "--chunk-size", help="Sequence chunk size for chunked KL loss."),
+    kd_tail_bucket: bool = typer.Option(
+        True,
+        "--kd-tail-bucket/--no-kd-tail-bucket",
+        help="KL over teacher top-K plus a merged 'rest' bucket (off = legacy top-K re-normalization).",
+    ),
     use_8bit_adam: bool = typer.Option(False, "--use-8bit-adam", help="Use bitsandbytes 8-bit AdamW on CUDA."),
     cpu_offload_optimizer: bool = typer.Option(
         False,
@@ -302,6 +313,7 @@ def qat(
         batch_size=batch_size,
         grad_accum_steps=grad_accum,
         chunk_size=chunk_size,
+        kd_tail_bucket=kd_tail_bucket,
         use_8bit_adam=use_8bit_adam,
         cpu_offload_optimizer=cpu_offload_optimizer,
         gradient_checkpointing=grad_ckpt,

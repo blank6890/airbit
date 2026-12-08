@@ -178,6 +178,28 @@ class GenericCausalLMAdapter(ModelAdapter):
             cfg.num_hidden_layers = orig_layers
         return layer
 
+    def build_rotary_emb(self) -> nn.Module | None:
+        """Instantiate the architecture's own model-level RoPE module (Llama/Qwen/Mistral/Phi...).
+
+        Current transformers decoder layers take precomputed ``position_embeddings`` instead of
+        owning a rotary module, so streamed layers need the model-level one. The class is found on a
+        zero-memory meta skeleton, then built for real on CPU (its ``inv_freq`` buffer is tiny).
+        """
+        from transformers import AutoModelForCausalLM
+
+        cfg = self.text_config
+        orig_layers = cfg.num_hidden_layers
+        cfg.num_hidden_layers = 1
+        try:
+            with torch.device("meta"):
+                skeleton = AutoModelForCausalLM.from_config(cfg)
+        finally:
+            cfg.num_hidden_layers = orig_layers
+        rotary = getattr(getattr(skeleton, "model", skeleton), "rotary_emb", None)
+        if rotary is None:
+            return None  # Older architectures whose layers own their rotary embedding
+        return type(rotary)(config=cfg)
+
 
 def get_model_adapter(hf_config: Any, tensor_names: set[str] | None = None) -> ModelAdapter:
     """Select the appropriate architecture adapter from Hugging Face config."""

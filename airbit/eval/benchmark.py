@@ -68,6 +68,11 @@ def evaluate_causal_lm(
 
     # Measure greedy generation throughput (decode tok/s)
     prompt = token_sequences[:1, : min(16, token_sequences.shape[1])].to(device=device, dtype=torch.long)
+    # Short warmup so JIT kernels (e.g. Triton GEMV) and CUDA allocators aren't timed as decode latency
+    if hasattr(model, "generate"):
+        _ = model.generate(input_ids=prompt, max_new_tokens=2, do_sample=False, use_cache=True)
+    else:
+        _ = model(input_ids=prompt)
     if device.type == "cuda":
         torch.cuda.synchronize()
     t0 = time.perf_counter()

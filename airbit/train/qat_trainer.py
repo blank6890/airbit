@@ -162,6 +162,7 @@ def run_offline_qat(
                         kl_weight=cfg.kl_weight,
                         ce_weight=cfg.ce_weight,
                         final_logit_softcapping=final_softcap,
+                        tail_bucket=cfg.kd_tail_bucket,
                     )
 
                     (loss / cfg.grad_accum_steps).backward()

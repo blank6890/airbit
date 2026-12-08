@@ -53,10 +53,21 @@ def _activation_distill_loss(
     student_out: torch.Tensor,
     teacher_out: torch.Tensor,
     cosine_weight: float = 0.1,
+    block_input: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Scale-invariant normalized MSE + optional cosine distance loss."""
+    """Scale-invariant normalized MSE + optional cosine distance loss.
+
+    With ``block_input`` (the student block's input hidden states) both terms are measured on what
+    the block *adds* to the residual stream: the student's update ``student_out - block_input`` vs
+    the update it needs, ``teacher_out - block_input``. Without it, they are measured on full block
+    outputs, where the residual stream dominates: the cosine term then sits near 1 and gives almost
+    no gradient, and the loss scale shrinks as the residual grows with depth.
+    """
     s = student_out.float()
     t = teacher_out.float()
+    if block_input is not None:
+        x = block_input.float()
+        s, t = s - x, t - x  # MSE numerator is unchanged; normalizer and cosine see the block update
     denom = t.pow(2).mean().clamp_min(1e-6)
     rel_mse = F.mse_loss(s, t) / denom
     if cosine_weight > 0.0:
@@ -150,7 +161,10 @@ def run_blockwise_distillation(
                     t_y = teacher_targets_cpu[b : b + cfg.batch_size].to(device=dev, dtype=dt)
                     pos = position_ids_1.expand(h_s.shape[0], -1)
                     s_y = run_decoder_layer_forward(student_layer, h_s, pos, causal_mask, rotary_emb)
-                    init_losses.append(float(_activation_distill_loss(s_y, t_y, cfg.cosine_loss_weight).item()))
+                    block_in = h_s if cfg.loss_on_block_delta else None
+                    init_losses.append(
+                        float(_activation_distill_loss(s_y, t_y, cfg.cosine_loss_weight, block_in).item())
+                    )
             loss_before = sum(init_losses) / max(1, len(init_losses))
 
             # Optimize student block parameters in float32 master precision or current dtype
@@ -172,7 +186,8 @@ def run_blockwise_distillation(
 
                     optimizer.zero_grad(set_to_none=True)
                     s_y = run_decoder_layer_forward(student_layer, h_s, pos, causal_mask, rotary_emb)
-                    loss = _activation_distill_loss(s_y, t_y, cfg.cosine_loss_weight)
+                    block_in = h_s if cfg.loss_on_block_delta else None
+                    loss = _activation_distill_loss(s_y, t_y, cfg.cosine_loss_weight, block_in)
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(student_layer.parameters(), 1.0)
                     optimizer.step()

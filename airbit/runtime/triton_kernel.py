@@ -93,7 +93,7 @@ if _TRITON_IMPORTED:
                 other=0,
             )
             bits = (vp >> bit_shift[None, :]) & 1
-            bv = tl.where(bits != 0, 1.0, -1.0)
+            bv = bits.to(tl.float32) * 2.0 - 1.0
             acc += tl.sum(xs[:, None] * bv, axis=0)
 
         slat = tl.load(slat_ptr + offs_r, mask=r_mask, other=0.0).to(tl.float32)
@@ -205,14 +205,18 @@ if _TRITON_IMPORTED:
                 other=0,
             )
             bits = (up >> bit_shift[None, :]) & 1
-            bu = tl.where(bits != 0, 1.0, -1.0)
+            bu = bits.to(tl.float32) * 2.0 - 1.0
             acc += tl.sum(bu * h_val[None, :], axis=1)
 
         su = tl.load(su_ptr + offs_o, mask=o_mask, other=0.0).to(tl.float32)
         out = acc * su
         if HAS_BIAS:
             out = out + tl.load(bias_ptr + offs_o, mask=o_mask, other=0.0).to(tl.float32)
-        tl.store(y_ptr + pid_m * stride_ym + offs_o * stride_yo, out, mask=o_mask)
+        tl.store(
+            y_ptr + pid_m * stride_ym + offs_o * stride_yo,
+            out.to(y_ptr.dtype.element_ty),
+            mask=o_mask,
+        )
 
     @triton.jit
     def _packed_step2_gemm_kernel(
@@ -276,7 +280,7 @@ if _TRITON_IMPORTED:
 
         tl.store(
             y_ptr + offs_m[:, None] * stride_ym + offs_o[None, :] * stride_yo,
-            out,
+            out.to(y_ptr.dtype.element_ty),
             mask=m_mask[:, None] & o_mask[None, :],
         )
 
@@ -318,22 +322,24 @@ def packed_littlebit_forward_triton(
     if m_tokens == 0:
         return x.new_empty((*orig_shape[:-1], out_features))
 
-    x_2d = x.reshape(m_tokens, in_features).contiguous()
-    vp = v_packed.contiguous()
-    up = u_packed.contiguous()
-    sv = s_v_row.contiguous()
-    sl = s_lat.contiguous()
-    su = s_u_row.contiguous()
+    x_2d = x.reshape(m_tokens, in_features)
+    if not x_2d.is_contiguous():
+        x_2d = x_2d.contiguous()
+    vp = v_packed if v_packed.is_contiguous() else v_packed.contiguous()
+    up = u_packed if u_packed.is_contiguous() else u_packed.contiguous()
+    sv = s_v_row if s_v_row.is_contiguous() else s_v_row.contiguous()
+    sl = s_lat if s_lat.is_contiguous() else s_lat.contiguous()
+    su = s_u_row if s_u_row.is_contiguous() else s_u_row.contiguous()
     has_bias = bias is not None
-    bias_c = bias.contiguous() if bias is not None else su  # Dummy valid pointer when HAS_BIAS=False
+    bias_c = (bias if bias.is_contiguous() else bias.contiguous()) if bias is not None else su
 
     hidden = torch.empty((m_tokens, rank), device=x.device, dtype=torch.float32)
-    out = torch.empty((m_tokens, out_features), device=x.device, dtype=torch.float32)
+    out = torch.empty((m_tokens, out_features), device=x.device, dtype=orig_dtype)
 
     if m_tokens < 16:
-        # Decode-optimized GEMV path
-        block_k = 64
-        block_r1 = 64
+        # Decode-optimized GEMV path: smaller output tiles + num_warps=2 improve SM occupancy on small ranks
+        block_k = 128
+        block_r1 = 32
         grid1 = (m_tokens, triton.cdiv(rank, block_r1))
         _packed_step1_gemv_kernel[grid1](
             x_2d,
@@ -351,9 +357,10 @@ def packed_littlebit_forward_triton(
             hidden.stride(1),
             BLOCK_K=block_k,
             BLOCK_R=block_r1,
+            num_warps=2,
         )
 
-        block_o = 64
+        block_o = 32
         block_r2 = 64
         grid2 = (m_tokens, triton.cdiv(out_features, block_o))
         _packed_step2_gemv_kernel[grid2](
@@ -373,6 +380,7 @@ def packed_littlebit_forward_triton(
             HAS_BIAS=has_bias,
             BLOCK_O=block_o,
             BLOCK_R=block_r2,
+            num_warps=2,
         )
     else:
         # Prefill-optimized tiled GEMM path
@@ -423,7 +431,7 @@ def packed_littlebit_forward_triton(
             BLOCK_R=block_r,
         )
 
-    return out.reshape(*orig_shape[:-1], out_features).to(dtype=orig_dtype)
+    return out.reshape(*orig_shape[:-1], out_features)
 
 
 def reference_tiled_packed_forward(

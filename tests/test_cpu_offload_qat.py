@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import pytest
 import torch
 import torch.nn as nn
 from transformers import Gemma2Config, Gemma2ForCausalLM
@@ -177,3 +178,38 @@ def test_budget_estimator_recommends_cpu_offload_on_16gb_gpu() -> None:
     assert budget.stage4_qat_cpu_offload_gpu_mem_gb < budget.stage4_qat_full_gpu_mem_gb
     assert budget.stage4_qat_cpu_offload_gpu_mem_gb <= 16.0
     assert "CPU-Offloaded" in budget.recommended_qat_strategy
+
+
+def test_qat_config_kd_tail_bucket_selects_the_kd_loss(tmp_path: Path) -> None:
+    torch.manual_seed(56)
+    teacher_dir = tmp_path / "teacher"
+    cfg = Gemma2Config(
+        vocab_size=128, hidden_size=64, intermediate_size=128, num_hidden_layers=1,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=16, sliding_window=32,
+        max_position_embeddings=64, tie_word_embeddings=True,
+    )
+    Gemma2ForCausalLM(cfg).save_pretrained(str(teacher_dir), safe_serialization=True)
+    stage2_dir, cache_dir = tmp_path / "stage2", tmp_path / "cache"
+    stream_convert_model(
+        CompressionConfig(
+            model_id=str(teacher_dir), output_dir=str(stage2_dir), target_bpw=0.6, itq_iters=5,
+            svid_iters=1, align_rank_to=16, min_rank=16, device="cpu", storage_dtype="float32",
+        )
+    )
+    extract_teacher_logits_streaming(
+        teacher_model_id=str(teacher_dir), token_sequences=torch.randint(1, 120, (2, 16)),
+        cache_dir=cache_dir, top_k=8, shard_size=2, micro_batch_size=2, device="cpu", dtype="float32",
+    )
+
+    def initial_kd_loss(tail_bucket: bool) -> float:
+        summary = run_offline_qat(
+            QATConfig(
+                student_dir=str(stage2_dir), logit_cache_dir=str(cache_dir),
+                output_dir=str(tmp_path / f"qat_{tail_bucket}"), max_steps=1, batch_size=2,
+                grad_accum_steps=1, kl_weight=1.0, ce_weight=0.0, gradient_checkpointing=False,
+                kd_tail_bucket=tail_bucket, device="cpu", dtype="float32",
+            )
+        )
+        return summary["initial_loss"]
+
+    assert initial_kd_loss(True) != pytest.approx(initial_kd_loss(False), rel=1e-3)

@@ -110,6 +110,7 @@ class DistillConfig:
     lr: float = 2e-3
     weight_decay: float = 0.0
     cosine_loss_weight: float = 0.1
+    loss_on_block_delta: bool = True  # Measure loss on the block's residual update (False = full outputs)
     device: str = "auto"
     dtype: str = "bfloat16"
     seed: int = 42
@@ -134,6 +135,7 @@ class QATConfig:
     grad_accum_steps: int = 8
     max_steps: int = 500
     chunk_size: int = 128  # Sequence chunk size for chunked KL loss
+    kd_tail_bucket: bool = True  # KL over top-K + merged "rest" bucket (False = legacy top-K renorm)
     gradient_checkpointing: bool = True
     use_8bit_adam: bool = False
     cpu_offload_optimizer: bool = False
