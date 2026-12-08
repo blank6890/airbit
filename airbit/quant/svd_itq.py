@@ -169,32 +169,47 @@ def initialize_littlebit_weights(
     itq_iters: int = 50,
     svid_iters: int = 3,
     seed: int = 42,
+    act_importance: torch.Tensor | None = None,
 ) -> LittleBitInitResult:
     """Initialize a LittleBit-2 low-rank binary layer from a dense FP16/BF16/FP32 weight matrix.
 
     Runs in float32 on the weight's current device for numerical accuracy:
-      1. Truncated SVD: W ≈ U_r diag(S_r) V_r^T
-      2. Balanced latent factors: U_tilde = U_r S_r^{1/2}, V_tilde = V_r S_r^{1/2}
-      3. (Optional, LittleBit-2) Joint-ITQ orthogonal rotation R aligning [U_tilde; V_tilde] to {-1,+1}^r
-      4. Dual-SVID + alternating closed-form scale refinement
+      1. Optional activation-importance column weighting: W_opt = W * diag(d) where d ~ sqrt(E[x^2])
+      2. Truncated SVD: W_opt ≈ U_r diag(S_r) V_r^T
+      3. Balanced latent factors: U_tilde = U_r S_r^{1/2}, V_tilde = V_r S_r^{1/2}
+      4. (Optional, LittleBit-2) Joint-ITQ orthogonal rotation R aligning [U_tilde; V_tilde] to {-1,+1}^r
+      5. Dual-SVID + alternating closed-form scale refinement, then absorb 1/d into s_v_row
     """
     w = weight.detach().to(torch.float32)
     out_features, in_features = w.shape
     rank = min(rank, out_features, in_features)
+
+    d: torch.Tensor | None = None
+    if act_importance is not None:
+        imp = act_importance.detach()
+        if imp.ndim != 1 or imp.shape[0] != in_features:
+            raise ValueError(
+                f"act_importance must have shape ({in_features},), got {tuple(imp.shape)}"
+            )
+        d = torch.sqrt(imp.to(device=w.device, dtype=torch.float32).clamp_min(1e-8))
+        d = (d / d.mean().clamp_min(1e-8)).clamp(1e-2, 1e2)
+        w_opt = w * d.unsqueeze(0)
+    else:
+        w_opt = w
 
     # Full thin SVD (or randomized svd_lowrank for large matrices where rank < 65% of min_dim)
     min_dim = min(out_features, in_features)
     if rank < int(0.65 * min_dim) and min_dim >= 1024:
         # Randomized SVD (Halko et al.) is ~15-30x faster than cuSOLVER full SVD on 7B-70B weights
         q = min(rank + 16, min_dim)
-        u_r, s_r, v_r = torch.svd_lowrank(w, q=q, niter=2)
+        u_r, s_r, v_r = torch.svd_lowrank(w_opt, q=q, niter=2)
         u_r = u_r[:, :rank]
         s_r = s_r[:rank]
         v_r = v_r[:, :rank]
-        total_energy = (w * w).sum().clamp_min(1e-12)
+        total_energy = (w_opt * w_opt).sum().clamp_min(1e-12)
         spectral_energy_ratio = float(((s_r * s_r).sum() / total_energy).clamp(0.0, 1.0).item())
     else:
-        u_full, s_full, vh_full = torch.linalg.svd(w, full_matrices=False)
+        u_full, s_full, vh_full = torch.linalg.svd(w_opt, full_matrices=False)
         u_r = u_full[:, :rank]
         s_r = s_full[:rank]
         v_r = vh_full[:rank, :].T
@@ -207,13 +222,13 @@ def initialize_littlebit_weights(
 
     # Measure baseline Dual-SVID error before Joint-ITQ
     s_u_base, s_v_base, s_lat_base, err_before = _dual_svid_decompose(
-        u_tilde, v_tilde, w, svid_iters=svid_iters
+        u_tilde, v_tilde, w_opt, svid_iters=svid_iters
     )
 
     if use_itq and itq_iters > 0:
         u_rot, v_rot, _ = _joint_itq_rotation(u_tilde, v_tilde, iters=itq_iters, seed=seed)
         s_u_rot, s_v_rot, s_lat_rot, err_after = _dual_svid_decompose(
-            u_rot, v_rot, w, svid_iters=svid_iters
+            u_rot, v_rot, w_opt, svid_iters=svid_iters
         )
         # Keep the rotated initialization whenever it improves or matches reconstruction error
         if err_after <= err_before:
@@ -228,6 +243,10 @@ def initialize_littlebit_weights(
         u_final, v_final = u_tilde, v_tilde
         s_u_row, s_v_row, s_lat = s_u_base, s_v_base, s_lat_base
         final_err = float(err_before.item())
+
+    # Absorb inverse channel scaling 1/d into input column scale s_v_row (zero inference overhead)
+    if d is not None:
+        s_v_row = s_v_row / d
 
     # Normalize latent shadow tensors to unit scale around {-1, +1} for stable SmoothSign QAT
     u_scale = u_final.abs().mean().clamp_min(1e-6)

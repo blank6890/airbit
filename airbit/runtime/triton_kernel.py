@@ -284,6 +284,224 @@ if _TRITON_IMPORTED:
             mask=m_mask[:, None] & o_mask[None, :],
         )
 
+    @triton.jit
+    def _group_quant_gemv_kernel(
+        x_ptr,
+        qw_ptr,
+        scales_ptr,
+        zeros_ptr,
+        bias_ptr,
+        y_ptr,
+        in_features,
+        out_features,
+        group_size,
+        stride_xm,
+        stride_xk,
+        stride_qo,
+        stride_qb,
+        stride_so,
+        stride_sg,
+        stride_zo,
+        stride_zg,
+        stride_ym,
+        stride_yo,
+        BITS: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        BLOCK_O: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Fused decode GEMV for 2/3/4-bit packed GroupQuantLinear.
+
+        Unpacks uint8 codes and dequantizes per group purely in registers without
+        materializing dense FP16/BF16 weights in GPU HBM.
+        """
+        pid_m = tl.program_id(0)
+        pid_o = tl.program_id(1)
+
+        offs_o = pid_o * BLOCK_O + tl.arange(0, BLOCK_O)
+        o_mask = offs_o < out_features
+        acc = tl.zeros((BLOCK_O,), dtype=tl.float32)
+
+        for k0 in range(0, in_features, BLOCK_K):
+            offs_k = k0 + tl.arange(0, BLOCK_K)
+            k_mask = offs_k < in_features
+            w_mask = o_mask[:, None] & k_mask[None, :]
+
+            x_val = tl.load(
+                x_ptr + pid_m * stride_xm + offs_k * stride_xk,
+                mask=k_mask,
+                other=0.0,
+            ).to(tl.float32)
+
+            if BITS == 4:
+                byte_idx = offs_k >> 1
+                bit_shift = ((offs_k & 1) << 2).to(tl.uint8)
+                packed = tl.load(
+                    qw_ptr + offs_o[:, None] * stride_qo + byte_idx[None, :] * stride_qb,
+                    mask=w_mask,
+                    other=0,
+                )
+                q = ((packed >> bit_shift[None, :]) & 15).to(tl.float32)
+            elif BITS == 2:
+                byte_idx = offs_k >> 2
+                bit_shift = ((offs_k & 3) << 1).to(tl.uint8)
+                packed = tl.load(
+                    qw_ptr + offs_o[:, None] * stride_qo + byte_idx[None, :] * stride_qb,
+                    mask=w_mask,
+                    other=0,
+                )
+                q = ((packed >> bit_shift[None, :]) & 3).to(tl.float32)
+            else:
+                # BITS == 3: 8 weights packed into 3 bytes (24 bits little-endian)
+                blk_idx = offs_k >> 3
+                lane = offs_k & 7
+                base_byte = blk_idx * 3
+                bit_shift = (lane * 3).to(tl.int32)
+                row_ptr = qw_ptr + offs_o[:, None] * stride_qo
+                b0 = tl.load(row_ptr + base_byte[None, :] * stride_qb, mask=w_mask, other=0).to(tl.int32)
+                b1 = tl.load(
+                    row_ptr + (base_byte[None, :] + 1) * stride_qb, mask=w_mask, other=0
+                ).to(tl.int32)
+                b2 = tl.load(
+                    row_ptr + (base_byte[None, :] + 2) * stride_qb, mask=w_mask, other=0
+                ).to(tl.int32)
+                word24 = b0 | (b1 << 8) | (b2 << 16)
+                q = ((word24 >> bit_shift[None, :]) & 7).to(tl.float32)
+
+            grp_idx = offs_k // group_size
+            s_tile = tl.load(
+                scales_ptr + offs_o[:, None] * stride_so + grp_idx[None, :] * stride_sg,
+                mask=w_mask,
+                other=0.0,
+            ).to(tl.float32)
+            z_tile = tl.load(
+                zeros_ptr + offs_o[:, None] * stride_zo + grp_idx[None, :] * stride_zg,
+                mask=w_mask,
+                other=0.0,
+            ).to(tl.float32)
+
+            w_deq = q * s_tile + z_tile
+            acc += tl.sum(w_deq * x_val[None, :], axis=1)
+
+        out = acc
+        if HAS_BIAS:
+            out = out + tl.load(bias_ptr + offs_o, mask=o_mask, other=0.0).to(tl.float32)
+        tl.store(
+            y_ptr + pid_m * stride_ym + offs_o * stride_yo,
+            out.to(y_ptr.dtype.element_ty),
+            mask=o_mask,
+        )
+
+    @triton.jit
+    def _group_quant_gemm_kernel(
+        x_ptr,
+        qw_ptr,
+        scales_ptr,
+        zeros_ptr,
+        bias_ptr,
+        y_ptr,
+        M,
+        in_features,
+        out_features,
+        group_size,
+        stride_xm,
+        stride_xk,
+        stride_qo,
+        stride_qb,
+        stride_so,
+        stride_sg,
+        stride_zo,
+        stride_zg,
+        stride_ym,
+        stride_yo,
+        BITS: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_O: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Fused prefill GEMM for 2/3/4-bit packed GroupQuantLinear using in-register unpack + tl.dot."""
+        pid_m = tl.program_id(0)
+        pid_o = tl.program_id(1)
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_o = pid_o * BLOCK_O + tl.arange(0, BLOCK_O)
+        m_mask = offs_m < M
+        o_mask = offs_o < out_features
+        acc = tl.zeros((BLOCK_M, BLOCK_O), dtype=tl.float32)
+
+        for k0 in range(0, in_features, BLOCK_K):
+            offs_k = k0 + tl.arange(0, BLOCK_K)
+            k_mask = offs_k < in_features
+            w_mask = k_mask[:, None] & o_mask[None, :]
+
+            x_tile = tl.load(
+                x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk,
+                mask=m_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+
+            # Unpack weights transposed directly as (BLOCK_K, BLOCK_O) for tl.dot(X, W^T)
+            if BITS == 4:
+                byte_idx = offs_k >> 1
+                bit_shift = ((offs_k & 1) << 2).to(tl.uint8)
+                packed = tl.load(
+                    qw_ptr + offs_o[None, :] * stride_qo + byte_idx[:, None] * stride_qb,
+                    mask=w_mask,
+                    other=0,
+                )
+                q_t = ((packed >> bit_shift[:, None]) & 15).to(tl.float32)
+            elif BITS == 2:
+                byte_idx = offs_k >> 2
+                bit_shift = ((offs_k & 3) << 1).to(tl.uint8)
+                packed = tl.load(
+                    qw_ptr + offs_o[None, :] * stride_qo + byte_idx[:, None] * stride_qb,
+                    mask=w_mask,
+                    other=0,
+                )
+                q_t = ((packed >> bit_shift[:, None]) & 3).to(tl.float32)
+            else:
+                blk_idx = offs_k >> 3
+                lane = offs_k & 7
+                base_byte = blk_idx * 3
+                bit_shift = (lane * 3).to(tl.int32)
+                col_ptr = qw_ptr + offs_o[None, :] * stride_qo
+                b0 = tl.load(col_ptr + base_byte[:, None] * stride_qb, mask=w_mask, other=0).to(tl.int32)
+                b1 = tl.load(
+                    col_ptr + (base_byte[:, None] + 1) * stride_qb, mask=w_mask, other=0
+                ).to(tl.int32)
+                b2 = tl.load(
+                    col_ptr + (base_byte[:, None] + 2) * stride_qb, mask=w_mask, other=0
+                ).to(tl.int32)
+                word24 = b0 | (b1 << 8) | (b2 << 16)
+                q_t = ((word24 >> bit_shift[:, None]) & 7).to(tl.float32)
+
+            grp_idx = offs_k // group_size
+            s_t = tl.load(
+                scales_ptr + offs_o[None, :] * stride_so + grp_idx[:, None] * stride_sg,
+                mask=w_mask,
+                other=0.0,
+            ).to(tl.float32)
+            z_t = tl.load(
+                zeros_ptr + offs_o[None, :] * stride_zo + grp_idx[:, None] * stride_zg,
+                mask=w_mask,
+                other=0.0,
+            ).to(tl.float32)
+
+            w_t = q_t * s_t + z_t
+            acc = tl.dot(x_tile, w_t, acc=acc, input_precision="ieee")
+
+        out = acc
+        if HAS_BIAS:
+            b = tl.load(bias_ptr + offs_o, mask=o_mask, other=0.0).to(tl.float32)
+            out = out + b[None, :]
+
+        tl.store(
+            y_ptr + offs_m[:, None] * stride_ym + offs_o[None, :] * stride_yo,
+            out.to(y_ptr.dtype.element_ty),
+            mask=m_mask[:, None] & o_mask[None, :],
+        )
+
 
 def packed_littlebit_forward_triton(
     x: torch.Tensor,
@@ -495,3 +713,227 @@ def reference_tiled_packed_forward(
     if bias is not None:
         out = out + bias.float().unsqueeze(0)
     return out.reshape(*orig_shape[:-1], out_features).to(dtype=orig_dtype)
+
+
+def _expected_group_quant_bytes(in_features: int, bits: int) -> int:
+    if bits == 4:
+        return math.ceil(in_features / 2)
+    if bits == 2:
+        return math.ceil(in_features / 4)
+    if bits == 3:
+        return math.ceil(in_features / 8) * 3
+    raise ValueError(f"Unsupported bits={bits}; expected one of (2, 3, 4)")
+
+
+def packed_group_quant_forward_triton(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    zeros: torch.Tensor,
+    in_features: int,
+    bits: int,
+    group_size: int,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Execute fused Triton 2/3/4-bit group-quantized unpack + GEMV/GEMM on CUDA."""
+    if not is_triton_available():
+        raise RuntimeError(
+            "Triton GPU kernel requires CUDA and Triton (`pip install \"airbit[cuda]\"`)."
+        )
+    if not x.is_cuda:
+        raise ValueError(f"Triton kernel requires CUDA input tensor, got {x.device}")
+    if bits not in (2, 3, 4):
+        raise ValueError(f"Unsupported bits={bits}; expected one of (2, 3, 4)")
+    if group_size <= 0:
+        raise ValueError(f"group_size must be positive, got {group_size}")
+
+    orig_shape = x.shape
+    orig_dtype = x.dtype
+    if orig_shape[-1] != in_features:
+        raise ValueError(f"Expected x.shape[-1] == {in_features}, got {orig_shape[-1]}")
+
+    out_features = qweight.shape[0]
+    expected_bytes = _expected_group_quant_bytes(in_features, bits)
+    num_groups = math.ceil(in_features / group_size)
+
+    if qweight.ndim != 2 or qweight.dtype != torch.uint8 or qweight.shape != (out_features, expected_bytes):
+        raise ValueError(
+            f"Expected qweight uint8 {(out_features, expected_bytes)}, got {qweight.dtype} {tuple(qweight.shape)}"
+        )
+    if scales.shape != (out_features, num_groups):
+        raise ValueError(
+            f"Expected scales {(out_features, num_groups)}, got {tuple(scales.shape)}"
+        )
+    if zeros.shape != (out_features, num_groups):
+        raise ValueError(
+            f"Expected zeros {(out_features, num_groups)}, got {tuple(zeros.shape)}"
+        )
+
+    m_tokens = x.numel() // in_features
+    if m_tokens == 0:
+        return x.new_empty((*orig_shape[:-1], out_features))
+
+    x_2d = x.reshape(m_tokens, in_features)
+    if not x_2d.is_contiguous():
+        x_2d = x_2d.contiguous()
+    qw = qweight if qweight.is_contiguous() else qweight.contiguous()
+    sc = scales if scales.is_contiguous() else scales.contiguous()
+    zr = zeros if zeros.is_contiguous() else zeros.contiguous()
+    has_bias = bias is not None
+    bias_c = (bias if bias.is_contiguous() else bias.contiguous()) if bias is not None else sc
+
+    out = torch.empty((m_tokens, out_features), device=x.device, dtype=orig_dtype)
+
+    if m_tokens < 16:
+        block_o = 32
+        block_k = 64
+        grid = (m_tokens, triton.cdiv(out_features, block_o))
+        _group_quant_gemv_kernel[grid](
+            x_2d,
+            qw,
+            sc,
+            zr,
+            bias_c,
+            out,
+            in_features,
+            out_features,
+            group_size,
+            x_2d.stride(0),
+            x_2d.stride(1),
+            qw.stride(0),
+            qw.stride(1),
+            sc.stride(0),
+            sc.stride(1),
+            zr.stride(0),
+            zr.stride(1),
+            out.stride(0),
+            out.stride(1),
+            BITS=bits,
+            HAS_BIAS=has_bias,
+            BLOCK_O=block_o,
+            BLOCK_K=block_k,
+            num_warps=2,
+        )
+    else:
+        block_m = 32 if m_tokens >= 32 else 16
+        block_o = 64
+        block_k = 32
+        grid = (triton.cdiv(m_tokens, block_m), triton.cdiv(out_features, block_o))
+        _group_quant_gemm_kernel[grid](
+            x_2d,
+            qw,
+            sc,
+            zr,
+            bias_c,
+            out,
+            m_tokens,
+            in_features,
+            out_features,
+            group_size,
+            x_2d.stride(0),
+            x_2d.stride(1),
+            qw.stride(0),
+            qw.stride(1),
+            sc.stride(0),
+            sc.stride(1),
+            zr.stride(0),
+            zr.stride(1),
+            out.stride(0),
+            out.stride(1),
+            BITS=bits,
+            HAS_BIAS=has_bias,
+            BLOCK_M=block_m,
+            BLOCK_O=block_o,
+            BLOCK_K=block_k,
+        )
+
+    return out.reshape(*orig_shape[:-1], out_features)
+
+
+def reference_group_quant_forward(
+    x: torch.Tensor,
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    zeros: torch.Tensor,
+    in_features: int,
+    bits: int,
+    group_size: int,
+    bias: torch.Tensor | None = None,
+    block_k: int = 32,
+) -> torch.Tensor:
+    """Pure-PyTorch tiled simulation matching the exact bit-unpacking math of the GroupQuant Triton kernels.
+
+    Useful for unit testing 2/3/4-bit bit-addressing and dequantization invariants on CPU-only machines.
+    """
+    if bits not in (2, 3, 4):
+        raise ValueError(f"Unsupported bits={bits}; expected one of (2, 3, 4)")
+    if group_size <= 0:
+        raise ValueError(f"group_size must be positive, got {group_size}")
+
+    orig_shape = x.shape
+    orig_dtype = x.dtype
+    if orig_shape[-1] != in_features:
+        raise ValueError(f"Expected x.shape[-1] == {in_features}, got {orig_shape[-1]}")
+
+    out_features = qweight.shape[0]
+    expected_bytes = _expected_group_quant_bytes(in_features, bits)
+    num_groups = math.ceil(in_features / group_size)
+
+    if qweight.ndim != 2 or qweight.dtype != torch.uint8 or qweight.shape != (out_features, expected_bytes):
+        raise ValueError(
+            f"Expected qweight uint8 {(out_features, expected_bytes)}, got {qweight.dtype} {tuple(qweight.shape)}"
+        )
+    if scales.shape != (out_features, num_groups):
+        raise ValueError(
+            f"Expected scales {(out_features, num_groups)}, got {tuple(scales.shape)}"
+        )
+    if zeros.shape != (out_features, num_groups):
+        raise ValueError(
+            f"Expected zeros {(out_features, num_groups)}, got {tuple(zeros.shape)}"
+        )
+
+    m_tokens = x.numel() // in_features
+    if m_tokens == 0:
+        return x.new_empty((*orig_shape[:-1], out_features))
+
+    dev = x.device
+    x_2d = x.reshape(m_tokens, in_features).float()
+    scales_f = scales.float()
+    zeros_f = zeros.float()
+    acc = torch.zeros((m_tokens, out_features), device=dev, dtype=torch.float32)
+
+    for k0 in range(0, in_features, block_k):
+        k1 = min(in_features, k0 + block_k)
+        offs_k = torch.arange(k0, k1, device=dev, dtype=torch.long)
+
+        if bits == 4:
+            byte_idx = offs_k >> 1
+            bit_shift = ((offs_k & 1) << 2).to(torch.uint8)
+            packed = qweight[:, byte_idx]
+            q_tile = ((packed >> bit_shift.unsqueeze(0)) & 0x0F).float()
+        elif bits == 2:
+            byte_idx = offs_k >> 2
+            bit_shift = ((offs_k & 3) << 1).to(torch.uint8)
+            packed = qweight[:, byte_idx]
+            q_tile = ((packed >> bit_shift.unsqueeze(0)) & 0x03).float()
+        else:
+            # bits == 3: exact 24-bit 8-weight block unpacking matching Triton
+            blk_idx = offs_k >> 3
+            lane = offs_k & 7
+            base_byte = blk_idx * 3
+            bit_shift = (lane * 3).to(torch.int32)
+            b0 = qweight[:, base_byte].to(torch.int32)
+            b1 = qweight[:, base_byte + 1].to(torch.int32)
+            b2 = qweight[:, base_byte + 2].to(torch.int32)
+            word24 = b0 | (b1 << 8) | (b2 << 16)
+            q_tile = ((word24 >> bit_shift.unsqueeze(0)) & 0x07).float()
+
+        grp_idx = offs_k // group_size
+        s_tile = scales_f[:, grp_idx]
+        z_tile = zeros_f[:, grp_idx]
+        w_tile = q_tile * s_tile + z_tile  # (out_features, k1 - k0)
+        acc = acc + x_2d[:, k0:k1] @ w_tile.T
+
+    if bias is not None:
+        acc = acc + bias.float().unsqueeze(0)
+    return acc.reshape(*orig_shape[:-1], out_features).to(dtype=orig_dtype)

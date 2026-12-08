@@ -50,12 +50,13 @@ def unpack_binary_matrix(
 
 
 def pack_module_weights(module: nn.Module) -> int:
-    """Recursively pack every LittleBitLinear inside `module` in-place. Returns count packed."""
+    """Recursively pack every LittleBitLinear and GroupQuantLinear inside `module` in-place. Returns count packed."""
+    from airbit.quant.group_quant import GroupQuantLinear
     from airbit.quant.littlebit_linear import LittleBitLinear
 
     count = 0
     for sub in module.modules():
-        if isinstance(sub, LittleBitLinear) and not sub.is_packed:
+        if isinstance(sub, (LittleBitLinear, GroupQuantLinear)) and not sub.is_packed:
             sub.pack()
             count += 1
     return count
@@ -85,12 +86,12 @@ def load_layer_safetensors(
 
 
 def summarize_packed_size_bytes(state_dict: dict[str, torch.Tensor]) -> dict[str, Any]:
-    """Return total byte breakdown between packed binary tensors and float scales."""
+    """Return total byte breakdown between packed weight bitstreams and scales/zeros/norms/LoRA."""
     binary_bytes = 0
     other_bytes = 0
     for name, t in state_dict.items():
         nbytes = t.numel() * t.element_size()
-        if name.endswith("_packed"):
+        if name.endswith("_packed") or name.endswith(".qweight") or name == "qweight":
             binary_bytes += nbytes
         else:
             other_bytes += nbytes

@@ -17,34 +17,41 @@ from airbit.core.checkpoint import JobState
 from airbit.core.config import DistillConfig
 from airbit.core.hardware import resolve_device, resolve_dtype
 from airbit.io.logit_cache import _build_causal_mask, run_decoder_layer_forward
-from airbit.io.model_io import _copy_hf_metadata_files, _get_nested_attr, _set_nested_attr
+from airbit.io.model_io import (
+    _atomic_write_json,
+    _copy_hf_metadata_files,
+    _get_nested_attr,
+    _set_nested_attr,
+    build_quant_linear_from_spec,
+    get_manifest_layer_specs,
+)
 from airbit.io.streamer import SafetensorsLayerStreamer, evict_memory
-from airbit.quant.littlebit_linear import LittleBitLinear
 from airbit.quant.packer import save_layer_safetensors
 
 
 def _build_student_block(
     adapter: Any,
     layer_idx: int,
-    ranks: dict[str, int],
+    specs: dict[str, dict[str, Any] | int],
     layer_file: Path,
     device: torch.device,
     dtype: torch.dtype,
 ) -> nn.Module:
     layer = adapter.build_decoder_layer(layer_idx)
-    for suffix, rank in ranks.items():
+    sd = load_file(str(layer_file), device="cpu")
+    for suffix, raw_spec in specs.items():
         orig = _get_nested_attr(layer, suffix)
         assert isinstance(orig, nn.Linear)
-        lb = LittleBitLinear(
-            in_features=orig.in_features,
-            out_features=orig.out_features,
-            rank=int(rank),
-            bias=orig.bias is not None,
-            dtype=dtype,
+        spec: dict[str, Any] = (
+            {"type": "littlebit", "rank": int(raw_spec)}
+            if isinstance(raw_spec, int)
+            else dict(raw_spec)
         )
-        _set_nested_attr(layer, suffix, lb)
+        if f"{suffix}.lora_a" in sd and int(spec.get("lora_rank", 0)) <= 0:
+            spec["lora_rank"] = int(sd[f"{suffix}.lora_a"].shape[0])
+        qmod = build_quant_linear_from_spec(spec, orig, dtype=dtype, packed=False)
+        _set_nested_attr(layer, suffix, qmod)
 
-    sd = load_file(str(layer_file), device="cpu")
     layer.load_state_dict(sd, strict=False)
     return layer.to(device=device, dtype=dtype)
 
@@ -124,13 +131,14 @@ def run_blockwise_distillation(
     student_in_cpu = teacher_in_cpu.clone()
     evict_memory(aux, embed_w)
 
-    layer_indices = sorted(int(k) for k in manifest["layer_ranks"].keys())
+    layer_specs_map = get_manifest_layer_specs(manifest)
+    layer_indices = sorted(int(k) for k in layer_specs_map.keys())
     all_metrics: dict[str, Any] = {}
 
     for layer_idx in layer_indices:
         layer_t0 = time.time()
         item_id = f"layer_{layer_idx:04d}"
-        ranks = manifest["layer_ranks"][str(layer_idx)]
+        specs = layer_specs_map[str(layer_idx)]
         src_layer_file = student_src / "layers" / f"{item_id}.safetensors"
         dst_layer_file = out_dir / "layers" / f"{item_id}.safetensors"
 
@@ -149,7 +157,7 @@ def run_blockwise_distillation(
 
         # Step 2: Load student block i (from dst if resuming, else from src)
         load_from = dst_layer_file if (job.is_item_done("blockwise_distill", item_id) and dst_layer_file.exists()) else src_layer_file
-        student_layer = _build_student_block(adapter, layer_idx, ranks, load_from, device=dev, dtype=dt)
+        student_layer = _build_student_block(adapter, layer_idx, specs, load_from, device=dev, dtype=dt)
 
         if not (job.is_item_done("blockwise_distill", item_id) and dst_layer_file.exists()):
             # Evaluate initial loss before block training
@@ -227,7 +235,7 @@ def run_blockwise_distillation(
             on_layer_done(layer_idx, len(layer_indices), metrics)
 
     manifest["distill_metrics"] = all_metrics
-    (out_dir / "airbit_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    _atomic_write_json(out_dir / "airbit_manifest.json", manifest)
 
     summary = {
         "layers_distilled": len(layer_indices),

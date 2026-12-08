@@ -17,16 +17,28 @@ from airbit.eval.benchmark import evaluate_causal_lm
 from airbit.io.logit_cache import extract_teacher_logits_streaming
 from airbit.io.model_io import load_airbit_causal_lm, pack_airbit_checkpoint, stream_convert_model
 from airbit.io.streamer import SafetensorsLayerStreamer
+from airbit.quant.imatrix import collect_imatrix_streaming
 from airbit.runtime import benchmark_cpu_kernel, build_cpu_kernel, get_runtime_status
 from airbit.train.blockwise import run_blockwise_distillation
 from airbit.train.qat_trainer import run_offline_qat
 
 app = typer.Typer(
     name="airbit",
-    help="AirBit: AirLLM-style layer streaming + LittleBit-2 sub-1-bit LLM compression & distillation.",
+    help="AirBit: AirLLM-style layer streaming + LittleBit-2 / AirBit-IQ LLM compression & distillation.",
     no_args_is_help=True,
 )
 console = Console()
+
+
+def _parse_hf_dataset_spec(hf_dataset: str) -> tuple[str, str | None, str]:
+    """Parse 'repo', 'repo:config', or 'repo:config:split' into (repo, config, split)."""
+    parts = [p.strip() for p in hf_dataset.split(":")]
+    repo = parts[0]
+    if not repo:
+        raise ValueError(f"Invalid --hf-dataset spec: {hf_dataset!r}")
+    config_name = parts[1] if len(parts) >= 2 and parts[1] else None
+    split = parts[2] if len(parts) >= 3 and parts[2] else "train"
+    return repo, config_name, split
 
 
 def _load_token_sequences(
@@ -35,8 +47,54 @@ def _load_token_sequences(
     num_samples: int,
     seq_len: int,
     seed: int = 42,
+    hf_dataset: str | None = None,
 ) -> torch.Tensor:
-    """Load calibration/training token sequences from a text/JSONL file or fallback synthetic tokens."""
+    """Load calibration/training token sequences from a streaming HF dataset, local file, or synthetic fallback."""
+    needed = num_samples * seq_len
+
+    if hf_dataset is not None:
+        from datasets import load_dataset
+        from transformers import AutoTokenizer
+
+        repo, config_name, split = _parse_hf_dataset_spec(hf_dataset)
+        tokenizer = AutoTokenizer.from_pretrained(model_id_or_dir)
+        ds_kwargs: dict[str, object] = {"split": split, "streaming": True}
+        if config_name is not None:
+            ds = load_dataset(repo, config_name, **ds_kwargs)
+        else:
+            ds = load_dataset(repo, **ds_kwargs)
+
+        ids: list[int] = []
+        eos_id = getattr(tokenizer, "eos_token_id", None)
+        for row in ds:
+            if not isinstance(row, dict):
+                continue
+            txt = row.get("text") or row.get("content") or row.get("prompt") or ""
+            if not txt:
+                for val in row.values():
+                    if isinstance(val, str) and val.strip():
+                        txt = val
+                        break
+            if not isinstance(txt, str) or not txt.strip():
+                continue
+            encoded = tokenizer.encode(txt, add_special_tokens=False)
+            if not encoded:
+                continue
+            ids.extend(encoded)
+            if eos_id is not None and len(ids) < needed:
+                ids.append(int(eos_id))
+            if len(ids) >= needed:
+                break
+
+        if not ids:
+            raise RuntimeError(f"No text tokens found in streaming HF dataset {hf_dataset!r}")
+        if len(ids) < needed:
+            reps = (needed // len(ids)) + 1
+            ids = (ids * reps)[:needed]
+        else:
+            ids = ids[:needed]
+        return torch.tensor(ids, dtype=torch.long).view(num_samples, seq_len)
+
     if dataset_path is not None:
         from transformers import AutoTokenizer
 
@@ -56,7 +114,6 @@ def _load_token_sequences(
 
         joined = "\n\n".join(texts)
         ids = tokenizer.encode(joined, add_special_tokens=False)
-        needed = num_samples * seq_len
         if len(ids) < needed:
             reps = (needed // max(1, len(ids))) + 1
             ids = (ids * reps)[:needed]
@@ -138,10 +195,80 @@ def inspect(
 
 
 @app.command()
+def imatrix(
+    model_id: str = typer.Argument(..., help="HF repo ID or local safetensors directory."),
+    out: str = typer.Option(..., "--out", "-o", help="Output .safetensors path or directory for imatrix."),
+    dataset: str | None = typer.Option(None, "--dataset", "-d", help="Optional text/JSONL calibration dataset."),
+    hf_dataset: str | None = typer.Option(
+        None,
+        "--hf-dataset",
+        help="Optional streaming HF dataset (format: 'repo', 'repo:config', or 'repo:config:split').",
+    ),
+    num_samples: int = typer.Option(64, "--num-samples", help="Number of calibration sequences."),
+    seq_len: int = typer.Option(256, "--seq-len", help="Tokens per calibration sequence."),
+    batch_size: int = typer.Option(4, "--batch-size", help="Micro-batch size per streamed layer."),
+    device: str = typer.Option("auto", "--device", help="Device: auto | cuda | cpu | mps."),
+    dtype: str = typer.Option("bfloat16", "--dtype", help="Compute dtype."),
+) -> None:
+    """Stage 0: Stream teacher 1 layer at a time to collect per-channel E(x^2) activation imatrix."""
+    tokens = _load_token_sequences(
+        model_id,
+        dataset,
+        num_samples=num_samples,
+        seq_len=seq_len,
+        hf_dataset=hf_dataset,
+    )
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[bold magenta]{task.description}"),
+        BarColumn(),
+        TextColumn("{task.completed}/{task.total}"),
+        TimeElapsedColumn(),
+        console=console,
+    ) as progress:
+        task_id = progress.add_task("Streaming activation imatrix", total=None)
+
+        def on_layer(idx: int, total: int, metrics: dict) -> None:
+            if progress.tasks[0].total is None:
+                progress.update(task_id, total=total)
+            mean_imp = metrics.get("mean_importance", "?")
+            progress.update(
+                task_id,
+                completed=idx + 1,
+                description=f"Layer {idx + 1}/{total} | mean_E[x^2]={mean_imp}",
+            )
+
+        summary = collect_imatrix_streaming(
+            model_id=model_id,
+            token_sequences=tokens,
+            out_path=out,
+            batch_size=batch_size,
+            device=device,
+            dtype=dtype,
+            on_layer_done=on_layer,
+        )
+
+    console.print(f"[bold green]Imatrix collection complete![/bold green] {summary}")
+
+
+@app.command()
 def convert(
     model_id: str = typer.Argument(..., help="HF repo ID or local safetensors directory (e.g. google/gemma-2-2b-it)."),
     out: str = typer.Option(..., "--out", "-o", help="Output directory for converted AirBit QAT checkpoint."),
-    bpw: float = typer.Option(0.5, "--bpw", help="Target bits-per-weight for transformer linears (0.1 - 1.0)."),
+    bpw: float = typer.Option(0.5, "--bpw", help="Target bits-per-weight for transformer linears (0.1 - 4.0)."),
+    preset: str = typer.Option(
+        "littlebit",
+        "--preset",
+        help="Quantization preset: littlebit | hybrid_3gb | hybrid_compact.",
+    ),
+    imatrix: str | None = typer.Option(
+        None,
+        "--imatrix",
+        help="Optional path to imatrix.safetensors (or directory) for activation-weighted init.",
+    ),
+    group_size: int = typer.Option(64, "--group-size", help="Group size for GroupQuantLinear projections."),
+    lora_rank: int = typer.Option(0, "--lora-rank", help="Optional LoRA residual adapter rank (0 = disabled)."),
     use_itq: bool = typer.Option(True, "--itq/--no-itq", help="Enable LittleBit-2 Joint-ITQ orthogonal rotation."),
     itq_iters: int = typer.Option(50, "--itq-iters", help="Joint-ITQ Procrustes iterations."),
     svid_iters: int = typer.Option(3, "--svid-iters", help="Dual-SVID alternating scale refinement iterations."),
@@ -149,11 +276,15 @@ def convert(
     dtype: str = typer.Option("bfloat16", "--dtype", help="Storage dtype for latent QAT weights."),
     boost_edges: float = typer.Option(0.0, "--boost-edges", help="Optional extra BPW for first and last layers."),
 ) -> None:
-    """Stage 1-2: Stream teacher 1 layer at a time and initialize LittleBit-2 sub-1-bit weights."""
+    """Stage 1-2: Stream teacher 1 layer at a time and initialize LittleBit-2 / AirBit-IQ hybrid weights."""
     cfg = CompressionConfig(
         model_id=model_id,
         output_dir=out,
         target_bpw=bpw,
+        quant_preset=preset,
+        imatrix_path=imatrix,
+        group_size=group_size,
+        lora_rank=lora_rank,
         use_itq=use_itq,
         itq_iters=itq_iters,
         svid_iters=svid_iters,
@@ -170,7 +301,7 @@ def convert(
         TimeElapsedColumn(),
         console=console,
     ) as progress:
-        task_id = progress.add_task("Streaming LittleBit-2 conversion", total=None)
+        task_id = progress.add_task(f"Streaming conversion ({preset})", total=None)
 
         def on_layer(idx: int, total: int, metrics: dict) -> None:
             if progress.tasks[0].total is None:
@@ -193,6 +324,11 @@ def distill(
     student: str = typer.Option(..., "--student", "-s", help="Converted AirBit QAT checkpoint directory."),
     out: str = typer.Option(..., "--out", "-o", help="Output directory for block-wise distilled checkpoint."),
     dataset: str | None = typer.Option(None, "--dataset", "-d", help="Optional text/JSONL calibration dataset."),
+    hf_dataset: str | None = typer.Option(
+        None,
+        "--hf-dataset",
+        help="Optional streaming HF dataset (format: 'repo', 'repo:config', or 'repo:config:split').",
+    ),
     num_samples: int = typer.Option(64, "--num-samples", help="Number of calibration sequences."),
     seq_len: int = typer.Option(256, "--seq-len", help="Tokens per calibration sequence."),
     batch_size: int = typer.Option(2, "--batch-size", help="Micro-batch size per block optimization step."),
@@ -207,7 +343,13 @@ def distill(
     dtype: str = typer.Option("bfloat16", "--dtype", help="Compute dtype."),
 ) -> None:
     """Stage 3a: Streaming 1-block-at-a-time MSE + cosine activation distillation."""
-    tokens = _load_token_sequences(teacher_id, dataset, num_samples=num_samples, seq_len=seq_len)
+    tokens = _load_token_sequences(
+        teacher_id,
+        dataset,
+        num_samples=num_samples,
+        seq_len=seq_len,
+        hf_dataset=hf_dataset,
+    )
     cfg = DistillConfig(
         teacher_model_id=teacher_id,
         student_dir=student,
@@ -254,6 +396,11 @@ def cache_logits(
     teacher_id: str = typer.Argument(..., help="Teacher HF model ID or local path."),
     out: str = typer.Option(..., "--out", "-o", help="Output directory for zstd top-K teacher logit shards."),
     dataset: str | None = typer.Option(None, "--dataset", "-d", help="Optional text/JSONL training dataset."),
+    hf_dataset: str | None = typer.Option(
+        None,
+        "--hf-dataset",
+        help="Optional streaming HF dataset (format: 'repo', 'repo:config', or 'repo:config:split').",
+    ),
     top_k: int = typer.Option(64, "--top-k", help="Number of top teacher logits to cache per token."),
     num_samples: int = typer.Option(64, "--num-samples", help="Number of sequences to cache."),
     seq_len: int = typer.Option(256, "--seq-len", help="Sequence length."),
@@ -263,7 +410,13 @@ def cache_logits(
     dtype: str = typer.Option("bfloat16", "--dtype", help="Compute dtype."),
 ) -> None:
     """Stage 3b: Single-pass streaming extraction of offline top-K teacher logits to SSD."""
-    tokens = _load_token_sequences(teacher_id, dataset, num_samples=num_samples, seq_len=seq_len)
+    tokens = _load_token_sequences(
+        teacher_id,
+        dataset,
+        num_samples=num_samples,
+        seq_len=seq_len,
+        hf_dataset=hf_dataset,
+    )
     console.print(f"Streaming teacher [bold]{teacher_id}[/bold] to cache top-{top_k} logits...")
     summary = extract_teacher_logits_streaming(
         teacher_model_id=teacher_id,
@@ -293,6 +446,21 @@ def qat(
         "--kd-tail-bucket/--no-kd-tail-bucket",
         help="KL over teacher top-K plus a merged 'rest' bucket (off = legacy top-K re-normalization).",
     ),
+    freeze_embeddings: bool = typer.Option(
+        True,
+        "--freeze-embeddings/--no-freeze-embeddings",
+        help="Freeze embed_tokens and lm_head during QAT to save VRAM and prevent vocab overfitting.",
+    ),
+    train_mode: str = typer.Option(
+        "full",
+        "--train-mode",
+        help="Trainable parameter subset: full | scales | lora.",
+    ),
+    lora_rank: int = typer.Option(0, "--lora-rank", help="LoRA adapter rank (used when --train-mode lora or >0)."),
+    lr_schedule: str = typer.Option("cosine", "--lr-schedule", help="LR schedule: cosine | constant."),
+    warmup_ratio: float = typer.Option(0.05, "--warmup-ratio", help="Linear warmup fraction of max_steps."),
+    tau_start: float = typer.Option(1.0, "--tau-start", help="Initial SmoothSign STE temperature."),
+    tau_end: float = typer.Option(4.0, "--tau-end", help="Final SmoothSign STE temperature."),
     use_8bit_adam: bool = typer.Option(False, "--use-8bit-adam", help="Use bitsandbytes 8-bit AdamW on CUDA."),
     cpu_offload_optimizer: bool = typer.Option(
         False,
@@ -314,6 +482,13 @@ def qat(
         grad_accum_steps=grad_accum,
         chunk_size=chunk_size,
         kd_tail_bucket=kd_tail_bucket,
+        freeze_embeddings=freeze_embeddings,
+        train_mode=train_mode,
+        lora_rank=lora_rank,
+        lr_schedule=lr_schedule,
+        warmup_ratio=warmup_ratio,
+        tau_start=tau_start,
+        tau_end=tau_end,
         use_8bit_adam=use_8bit_adam,
         cpu_offload_optimizer=cpu_offload_optimizer,
         gradient_checkpointing=grad_ckpt,
@@ -325,7 +500,8 @@ def qat(
         if step == 1 or step % max(1, max_steps // 10) == 0 or step == max_steps:
             console.print(
                 f"step {step}/{max_steps} | loss={stats['loss']:.4f} "
-                f"(kl={stats['kl_loss']:.4f}, ce={stats['ce_loss']:.4f})"
+                f"(kl={stats['kl_loss']:.4f}, ce={stats['ce_loss']:.4f}) "
+                f"| lr={stats.get('lr', lr):.2e} | tau={stats.get('smooth_tau', tau_start):.2f}"
             )
 
     summary = run_offline_qat(cfg, on_step_done=on_step)
@@ -336,9 +512,24 @@ def qat(
 def pack(
     student: str = typer.Argument(..., help="AirBit QAT checkpoint directory."),
     out: str = typer.Option(..., "--out", "-o", help="Output directory for compact bit-packed checkpoint."),
+    embed_bits: int = typer.Option(
+        16,
+        "--embed-bits",
+        help="Bit-width for embed_tokens & lm_head: 16 (FP16/BF16) | 8 (INT8) | 4 (INT4).",
+    ),
+    embed_group_size: int = typer.Option(
+        64,
+        "--embed-group-size",
+        help="Group size when quantizing embed_tokens & lm_head with --embed-bits 4.",
+    ),
 ) -> None:
-    """Stage 5: Bit-pack binary U, V latent factors into compact uint8 .airbit safetensors."""
-    stats = pack_airbit_checkpoint(student, out)
+    """Stage 5: Bit-pack quantized transformer blocks (and optional INT4/INT8 embeddings/LM head)."""
+    stats = pack_airbit_checkpoint(
+        student,
+        out,
+        embed_bits=embed_bits,
+        embed_group_size=embed_group_size,
+    )
     console.print(f"[bold green]Packed checkpoint saved to {out}![/bold green]")
     console.print(stats)
 
@@ -347,6 +538,11 @@ def pack(
 def bench(
     checkpoint: str = typer.Argument(..., help="AirBit checkpoint directory (QAT or packed)."),
     dataset: str | None = typer.Option(None, "--dataset", "-d", help="Optional text/JSONL eval file."),
+    hf_dataset: str | None = typer.Option(
+        None,
+        "--hf-dataset",
+        help="Optional streaming HF eval dataset (format: 'repo', 'repo:config', or 'repo:config:split').",
+    ),
     num_samples: int = typer.Option(8, "--num-samples", help="Number of eval sequences."),
     seq_len: int = typer.Option(128, "--seq-len", help="Sequence length for perplexity."),
     gen_tokens: int = typer.Option(32, "--gen-tokens", help="Tokens to generate for tok/s measurement."),
@@ -357,7 +553,13 @@ def bench(
     """Benchmark perplexity, memory footprint, and generation tok/s of an AirBit model."""
     dev = resolve_device(device)
     model = load_airbit_causal_lm(checkpoint, device=dev, dtype=dtype, runtime_backend=backend)
-    tokens = _load_token_sequences(checkpoint, dataset, num_samples=num_samples, seq_len=seq_len)
+    tokens = _load_token_sequences(
+        checkpoint,
+        dataset,
+        num_samples=num_samples,
+        seq_len=seq_len,
+        hf_dataset=hf_dataset,
+    )
     res = evaluate_causal_lm(model, tokens, device=dev, gen_tokens=gen_tokens)
 
     table = Table(title=f"AirBit Benchmark: {checkpoint} (backend={backend})")
