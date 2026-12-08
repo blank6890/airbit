@@ -11,6 +11,7 @@ import torch.nn as nn
 from airbit.quant.group_quant import (
     GroupQuantInitResult,
     GroupQuantLinear,
+    clamp_group_quant_scales_,
     pack_group_uint,
     packed_row_bytes,
     unpack_group_uint,
@@ -451,3 +452,44 @@ def test_dead_channel_all_zero_imatrix_matches_unweighted(bits: int) -> None:
     # Dead groups 1 and 2 must match unweighted fallback identically
     assert torch.allclose(mod_partial.scales[:, 1:], mod_none.scales[:, 1:], atol=1e-6)
     assert torch.allclose(mod_partial.zeros[:, 1:], mod_none.zeros[:, 1:], atol=1e-6)
+
+
+@pytest.mark.parametrize("bits", [2, 3, 4])
+def test_group_quant_negative_and_tiny_scale_clamp_protection(bits: int) -> None:
+    """Negative/zero/tiny scales stay clamped >= 1e-6 in _fake_quant_weight, pack(), and post-step clamp."""
+    torch.manual_seed(404 + bits)
+    linear = nn.Linear(64, 32, bias=True)
+    mod, _ = GroupQuantLinear.from_linear(linear, bits=bits, group_size=32, storage_dtype=torch.float32)
+
+    # Inject negative, zero, and sub-floor scales to simulate unstable optimizer steps
+    with torch.no_grad():
+        mod.scales[0, 0] = -0.5
+        mod.scales[1, 0] = 0.0
+        mod.scales[2, 1] = 1e-12
+
+    x = torch.randn(2, 4, 64, dtype=torch.float32)
+    w_hat = mod._fake_quant_weight(torch.float32)
+    assert torch.isfinite(w_hat).all()
+    y_qat = mod(x)
+    assert torch.isfinite(y_qat).all()
+
+    # pack() must clamp scales in-place to >= 1e-6 and preserve exact QAT <-> Packed parity
+    mod.pack()
+    assert torch.isfinite(mod.scales).all()
+    assert (mod.scales >= torch.tensor(1e-6, dtype=mod.scales.dtype)).all()
+    y_packed = mod(x)
+    assert torch.isfinite(y_packed).all()
+    assert torch.allclose(y_qat, y_packed, atol=1e-5)
+
+    # Unpack, run aggressive AdamW steps + clamp_group_quant_scales_, verify scales stay >= 1e-6
+    mod.unpack_to_qat()
+    opt = torch.optim.AdamW(mod.parameters(), lr=1.0)
+    for _ in range(3):
+        opt.zero_grad(set_to_none=True)
+        loss = mod(x).pow(2).mean()
+        loss.backward()
+        opt.step()
+        clamp_group_quant_scales_(mod)
+        assert torch.isfinite(mod.scales).all()
+        assert (mod.scales >= torch.tensor(1e-6, dtype=mod.scales.dtype)).all()
+        assert torch.isfinite(mod(x)).all()

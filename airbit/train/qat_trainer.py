@@ -26,7 +26,7 @@ from airbit.io.model_io import (
     load_airbit_causal_lm,
 )
 from airbit.io.streamer import evict_memory
-from airbit.quant.group_quant import GroupQuantLinear
+from airbit.quant.group_quant import GroupQuantLinear, clamp_group_quant_scales_
 from airbit.quant.littlebit_linear import LittleBitLinear
 from airbit.quant.packer import save_layer_safetensors
 from airbit.train.chunked_kl import chunked_topk_kd_loss
@@ -94,6 +94,10 @@ def _configure_qat_trainability(
             elif isinstance(mod, GroupQuantLinear):
                 if mod.weight is not None:
                     mod.weight.requires_grad_(False)
+                if cfg.train_mode == "lora":
+                    # Classic QLoRA: keep quantized group scales/zeros frozen at LoRA LR
+                    mod.scales.requires_grad_(False)
+                    mod.zeros.requires_grad_(False)
 
     if cfg.freeze_embeddings:
         embed_mod = getattr(backbone, "embed_tokens", None)
@@ -346,6 +350,8 @@ def run_offline_qat(
             optimizer.step()
             stepped = True
 
+        if stepped:
+            clamp_group_quant_scales_(model)
         optimizer.zero_grad(set_to_none=True)
         if scheduler is not None and stepped:
             scheduler.step()

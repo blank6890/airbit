@@ -10,6 +10,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 _SUPPORTED_BITS = (2, 3, 4)
+_SCALE_FLOOR = 1e-6
+
+
+@torch.no_grad()
+def clamp_group_quant_scales_(module: nn.Module, min_scale: float = _SCALE_FLOOR) -> None:
+    """Project all `GroupQuantLinear.scales` parameters in `module` onto `[min_scale, +inf)`."""
+    for mod in module.modules():
+        if isinstance(mod, GroupQuantLinear) and not mod.scales.is_meta:
+            mod.scales.data.clamp_(min=min_scale)
 
 
 def packed_row_bytes(in_features: int, bits: int) -> int:
@@ -386,15 +395,14 @@ class GroupQuantLinear(nn.Module):
             lora_rank=lora_rank,
         )
         assert mod.weight is not None
-        scale_floor = 1e-6 if storage_dtype == torch.float16 else 1e-8
         mod.weight.copy_(w_orig.to(storage_dtype))
-        mod.scales.copy_(best_scale.clamp_min(scale_floor).to(storage_dtype))
+        mod.scales.copy_(best_scale.clamp_min(_SCALE_FLOOR).to(storage_dtype))
         mod.zeros.copy_(best_zero.to(storage_dtype))
         if linear.bias is not None and mod.bias is not None:
             mod.bias.copy_(linear.bias.detach().to(storage_dtype))
 
         # Compute exact post-storage reconstruction diagnostics
-        s_exp = _expand_group_param(mod.scales.float().clamp_min(1e-8), group_size, in_features)
+        s_exp = _expand_group_param(mod.scales.float().clamp_min(_SCALE_FLOOR), group_size, in_features)
         z_exp = _expand_group_param(mod.zeros.float(), group_size, in_features)
         q_final = ((mod.weight.float() - z_exp) / s_exp).clamp(0.0, qmax).round()
         w_recon = q_final * s_exp + z_exp
@@ -416,16 +424,29 @@ class GroupQuantLinear(nn.Module):
             weighted_rel_error=weighted_rel_error,
         )
 
+    def _fake_quant_weight(self, compute_dtype: torch.dtype) -> torch.Tensor:
+        """Return STE fake-quantized dense weight in `compute_dtype` with scales clamped >= `_SCALE_FLOOR`."""
+        assert self.weight is not None
+        scale = self.scales.float().clamp_min(_SCALE_FLOOR)
+        s_exp = _expand_group_param(scale, self.group_size, self.in_features)
+        z_exp = _expand_group_param(self.zeros.float(), self.group_size, self.in_features)
+        # Detach scales/zeros inside rounding index so STE passes d/dw = 1 within [0, qmax]
+        # while scales and zeros receive their exact affine dequantization gradients (q_int, 1).
+        q_clamped = ((self.weight.float() - z_exp.detach()) / s_exp.detach()).clamp(
+            0.0, float(self.qmax)
+        )
+        q_ste = q_clamped + (q_clamped.round() - q_clamped).detach()
+        return (q_ste * s_exp + z_exp).to(compute_dtype)
+
     @torch.no_grad()
     def pack(self) -> "GroupQuantLinear":
         """Quantize shadow weight using current scales/zeros into uint8 `qweight` and free float weight."""
         if self.is_packed:
             return self
         assert self.weight is not None
-        scale_floor = 1e-6 if self.scales.dtype == torch.float16 else 1e-8
         if not self.scales.is_meta:
-            self.scales.data.clamp_(min=scale_floor)
-        s_f = self.scales.detach().float().clamp_min(scale_floor)
+            self.scales.data.clamp_(min=_SCALE_FLOOR)
+        s_f = self.scales.detach().float().clamp_min(_SCALE_FLOOR)
         z_f = self.zeros.detach().float()
         s_exp = _expand_group_param(s_f, self.group_size, self.in_features)
         z_exp = _expand_group_param(z_f, self.group_size, self.in_features)
@@ -446,10 +467,9 @@ class GroupQuantLinear(nn.Module):
             return self
         assert self.qweight is not None
         target_dtype = dtype or self.scales.dtype
-        scale_floor = 1e-6 if self.scales.dtype == torch.float16 else 1e-8
         q = unpack_group_uint(self.qweight, self.in_features, self.bits).to(torch.float32)
         s_exp = _expand_group_param(
-            self.scales.detach().float().clamp_min(scale_floor), self.group_size, self.in_features
+            self.scales.detach().float().clamp_min(_SCALE_FLOOR), self.group_size, self.in_features
         )
         z_exp = _expand_group_param(self.zeros.detach().float(), self.group_size, self.in_features)
         w_restored = (q * s_exp + z_exp).to(target_dtype)
@@ -462,8 +482,12 @@ class GroupQuantLinear(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
         compute_dtype = self.scales.dtype
-        scale_floor = 1e-6 if compute_dtype == torch.float16 else 1e-8
         x_in = x.to(compute_dtype)
+        bias = (
+            None
+            if self.bias is None
+            else (self.bias if self.bias.dtype == compute_dtype else self.bias.to(compute_dtype))
+        )
 
         if self.is_packed:
             assert self.qweight is not None
@@ -493,30 +517,19 @@ class GroupQuantLinear(nn.Module):
                     in_features=self.in_features,
                     bits=self.bits,
                     group_size=self.group_size,
-                    bias=self.bias,
+                    bias=bias,
                 )
             else:
                 q = unpack_group_uint(self.qweight, self.in_features, self.bits).to(torch.float32)
                 s_exp = _expand_group_param(
-                    self.scales.float().clamp_min(scale_floor), self.group_size, self.in_features
+                    self.scales.float().clamp_min(_SCALE_FLOOR), self.group_size, self.in_features
                 )
                 z_exp = _expand_group_param(self.zeros.float(), self.group_size, self.in_features)
                 w_hat = (q * s_exp + z_exp).to(compute_dtype)
-                out = F.linear(x_in, w_hat, self.bias)
+                out = F.linear(x_in, w_hat, bias)
         else:
-            assert self.weight is not None
-            s_exp = _expand_group_param(
-                self.scales.float().clamp_min(scale_floor), self.group_size, self.in_features
-            )
-            z_exp = _expand_group_param(self.zeros.float(), self.group_size, self.in_features)
-            # Detach scales/zeros inside rounding index so STE passes d/dw = 1 within [0, qmax]
-            # while scales and zeros receive their exact affine dequantization gradients (q_int, 1).
-            q_clamped = ((self.weight.float() - z_exp.detach()) / s_exp.detach()).clamp(
-                0.0, float(self.qmax)
-            )
-            q_ste = q_clamped + (q_clamped.round() - q_clamped).detach()
-            w_hat = (q_ste * s_exp + z_exp).to(compute_dtype)
-            out = F.linear(x_in, w_hat, self.bias)
+            w_hat = self._fake_quant_weight(compute_dtype)
+            out = F.linear(x_in, w_hat, bias)
 
         if self.lora_rank > 0 and self.lora_a is not None and self.lora_b is not None:
             lora_scale = self.lora_alpha / self.lora_rank

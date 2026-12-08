@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import time
 from pathlib import Path
@@ -26,6 +27,7 @@ from airbit.io.model_io import (
     get_manifest_layer_specs,
 )
 from airbit.io.streamer import SafetensorsLayerStreamer, evict_memory
+from airbit.quant.group_quant import clamp_group_quant_scales_
 from airbit.quant.packer import save_layer_safetensors
 
 
@@ -160,20 +162,24 @@ def run_blockwise_distillation(
         student_layer = _build_student_block(adapter, layer_idx, specs, load_from, device=dev, dtype=dt)
 
         if not (job.is_item_done("blockwise_distill", item_id) and dst_layer_file.exists()):
-            # Evaluate initial loss before block training
-            student_layer.eval()
-            init_losses: list[float] = []
-            with torch.no_grad():
-                for b in range(0, num_samples, cfg.batch_size):
-                    h_s = student_in_cpu[b : b + cfg.batch_size].to(device=dev, dtype=dt)
-                    t_y = teacher_targets_cpu[b : b + cfg.batch_size].to(device=dev, dtype=dt)
-                    pos = position_ids_1.expand(h_s.shape[0], -1)
-                    s_y = run_decoder_layer_forward(student_layer, h_s, pos, causal_mask, rotary_emb)
-                    block_in = h_s if cfg.loss_on_block_delta else None
-                    init_losses.append(
-                        float(_activation_distill_loss(s_y, t_y, cfg.cosine_loss_weight, block_in).item())
-                    )
-            loss_before = sum(init_losses) / max(1, len(init_losses))
+            def _eval_block_loss() -> float:
+                student_layer.eval()
+                eval_losses: list[float] = []
+                with torch.no_grad():
+                    for b in range(0, num_samples, cfg.batch_size):
+                        h_s = student_in_cpu[b : b + cfg.batch_size].to(device=dev, dtype=dt)
+                        t_y = teacher_targets_cpu[b : b + cfg.batch_size].to(device=dev, dtype=dt)
+                        pos = position_ids_1.expand(h_s.shape[0], -1)
+                        s_y = run_decoder_layer_forward(student_layer, h_s, pos, causal_mask, rotary_emb)
+                        block_in = h_s if cfg.loss_on_block_delta else None
+                        eval_losses.append(
+                            float(_activation_distill_loss(s_y, t_y, cfg.cosine_loss_weight, block_in).item())
+                        )
+                return sum(eval_losses) / max(1, len(eval_losses))
+
+            # Evaluate initial loss and snapshot CPU checkpoint before block training
+            loss_before = _eval_block_loss()
+            best_state = {k: v.detach().cpu().clone() for k, v in student_layer.state_dict().items()}
 
             # Optimize student block parameters in float32 master precision or current dtype
             student_layer.train()
@@ -182,10 +188,9 @@ def run_blockwise_distillation(
                 lr=cfg.lr,
                 weight_decay=cfg.weight_decay,
             )
-            last_epoch_losses: list[float] = []
+            had_nonfinite = False
             for _epoch in range(cfg.epochs_per_block):
                 perm = torch.randperm(num_samples)
-                epoch_losses: list[float] = []
                 for b in range(0, num_samples, cfg.batch_size):
                     idx = perm[b : b + cfg.batch_size]
                     h_s = student_in_cpu[idx].to(device=dev, dtype=dt)
@@ -196,19 +201,32 @@ def run_blockwise_distillation(
                     s_y = run_decoder_layer_forward(student_layer, h_s, pos, causal_mask, rotary_emb)
                     block_in = h_s if cfg.loss_on_block_delta else None
                     loss = _activation_distill_loss(s_y, t_y, cfg.cosine_loss_weight, block_in)
+                    if not torch.isfinite(loss):
+                        had_nonfinite = True
+                        break
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(student_layer.parameters(), 1.0)
                     optimizer.step()
-                    epoch_losses.append(float(loss.item()))
-                last_epoch_losses = epoch_losses
+                    clamp_group_quant_scales_(student_layer)
+                if had_nonfinite:
+                    break
 
-            loss_after = sum(last_epoch_losses) / max(1, len(last_epoch_losses))
+            loss_after = float("nan") if had_nonfinite else _eval_block_loss()
+            rolled_back = False
+            if (not math.isfinite(loss_after)) or (
+                math.isfinite(loss_before) and loss_after >= loss_before
+            ):
+                student_layer.load_state_dict({k: v.to(device=dev) for k, v in best_state.items()})
+                loss_after = loss_before
+                rolled_back = True
+
             save_layer_safetensors(student_layer.state_dict(), dst_layer_file)
-            evict_memory(optimizer)
+            evict_memory(optimizer, best_state)
 
             metrics = {
                 "loss_before": round(loss_before, 5),
                 "loss_after": round(loss_after, 5),
+                "rolled_back": rolled_back,
                 "elapsed_sec": round(time.time() - layer_t0, 2),
             }
             all_metrics[str(layer_idx)] = metrics

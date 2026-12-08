@@ -280,12 +280,21 @@ def test_train_mode_lora_persists_manifest_and_pack_load_parity(tmp_path: Path) 
         for spec in layer_specs.values():
             assert spec["lora_rank"] == 4
 
-    # Verify base weights remained frozen and lora_b became non-zero
+    # Verify base weights AND GroupQuant scales/zeros remained frozen while LittleBit scales & LoRA updated
+    src_l0 = load_file(str(student_dir / "layers" / "layer_0000.safetensors"))
+    dst_l0 = load_file(str(qat_dir / "layers" / "layer_0000.safetensors"))
+    assert torch.equal(src_l0["self_attn.q_proj.weight"], dst_l0["self_attn.q_proj.weight"])
+    assert torch.equal(src_l0["self_attn.q_proj.scales"], dst_l0["self_attn.q_proj.scales"])
+    assert torch.equal(src_l0["self_attn.q_proj.zeros"], dst_l0["self_attn.q_proj.zeros"])
+
     src_l1 = load_file(str(student_dir / "layers" / "layer_0001.safetensors"))
     dst_l1 = load_file(str(qat_dir / "layers" / "layer_0001.safetensors"))
     assert torch.equal(src_l1["self_attn.q_proj.weight"], dst_l1["self_attn.q_proj.weight"])
+    assert torch.equal(src_l1["self_attn.q_proj.scales"], dst_l1["self_attn.q_proj.scales"])
+    assert torch.equal(src_l1["self_attn.q_proj.zeros"], dst_l1["self_attn.q_proj.zeros"])
     assert torch.equal(src_l1["mlp.gate_proj.u_latent"], dst_l1["mlp.gate_proj.u_latent"])
     assert torch.equal(src_l1["mlp.gate_proj.v_latent"], dst_l1["mlp.gate_proj.v_latent"])
+    assert not torch.equal(src_l1["mlp.gate_proj.s_lat"], dst_l1["mlp.gate_proj.s_lat"])
     assert dst_l1["self_attn.q_proj.lora_a"].shape[0] == 4
     assert dst_l1["mlp.gate_proj.lora_a"].shape[0] == 4
     assert dst_l1["self_attn.q_proj.lora_b"].abs().sum().item() > 0
@@ -390,4 +399,91 @@ def test_amp_fp16_promotes_only_trainable_params_and_restores_dtype(tmp_path: Pa
         assert cuda_summary["use_grad_scaler"] is True
         saved_l1 = load_file(str(cuda_out / "layers" / "layer_0001.safetensors"))
         assert saved_l1["mlp.gate_proj.s_lat"].dtype == torch.float16
+
+
+def test_train_mode_lora_freezes_group_quant_scales_and_zeros(tmp_path: Path) -> None:
+    """train_mode='lora' freezes GroupQuantLinear scales/zeros (classic QLoRA) while training LoRA & LittleBit scales."""
+    student_dir, cache_dir, _ = _setup_hybrid_student_and_cache(tmp_path)
+    manifest = json.loads((student_dir / "airbit_manifest.json").read_text(encoding="utf-8"))
+
+    model = load_airbit_causal_lm(student_dir, device="cpu", dtype=torch.float16, packed=False)
+    cfg = QATConfig(
+        student_dir=str(student_dir),
+        logit_cache_dir=str(cache_dir),
+        output_dir=str(tmp_path / "qat_lora_cfg"),
+        max_steps=2,
+        train_mode="lora",
+        lora_rank=4,
+        freeze_embeddings=True,
+        use_amp_fp16=True,
+        gradient_checkpointing=False,
+        device="cpu",
+        dtype="float16",
+    )
+    _configure_qat_trainability(model, cfg, manifest)
+
+    gq_count = 0
+    lb_count = 0
+    for mod in model.modules():
+        if isinstance(mod, GroupQuantLinear):
+            gq_count += 1
+            assert mod.weight is not None and not mod.weight.requires_grad
+            assert not mod.scales.requires_grad
+            assert not mod.zeros.requires_grad
+            assert mod.lora_a is not None and mod.lora_a.requires_grad
+            assert mod.lora_b is not None and mod.lora_b.requires_grad
+        elif isinstance(mod, LittleBitLinear):
+            lb_count += 1
+            assert mod.u_latent is not None and not mod.u_latent.requires_grad
+            assert mod.v_latent is not None and not mod.v_latent.requires_grad
+            assert mod.s_u_row.requires_grad
+            assert mod.s_v_row.requires_grad
+            assert mod.s_lat.requires_grad
+            assert mod.lora_a is not None and mod.lora_a.requires_grad
+            assert mod.lora_b is not None and mod.lora_b.requires_grad
+    assert gq_count > 0 and lb_count > 0
+
+    # Under AMP FP16 promotion, frozen GroupQuant scales/zeros stay FP16 while LoRA params promote to FP32
+    promoted = _prepare_amp_fp16_trainable_params(model)
+    assert len(promoted) > 0
+    for mod in model.modules():
+        if isinstance(mod, GroupQuantLinear):
+            assert mod.scales.dtype == torch.float16
+            assert mod.zeros.dtype == torch.float16
+            assert mod.lora_a is not None and mod.lora_a.dtype == torch.float32
+            assert mod.lora_b is not None and mod.lora_b.dtype == torch.float32
+    _restore_amp_fp16_param_dtypes(promoted)
+
+
+def test_qat_clamps_group_quant_scales_after_optimizer_step(tmp_path: Path) -> None:
+    """run_offline_qat clamps GroupQuantLinear.scales >= 1e-6 after every optimizer step even at aggressive LR."""
+    student_dir, cache_dir, _ = _setup_hybrid_student_and_cache(tmp_path)
+    out_dir = tmp_path / "qat_aggressive_scales"
+
+    summary = run_offline_qat(
+        QATConfig(
+            student_dir=str(student_dir),
+            logit_cache_dir=str(cache_dir),
+            output_dir=str(out_dir),
+            max_steps=6,
+            lr=0.5,
+            batch_size=2,
+            grad_accum_steps=1,
+            chunk_size=8,
+            train_mode="scales",
+            freeze_embeddings=True,
+            gradient_checkpointing=False,
+            device="cpu",
+            dtype="float32",
+        )
+    )
+    assert summary["steps"] == 6
+    for layer_file in sorted((out_dir / "layers").glob("layer_*.safetensors")):
+        sd = load_file(str(layer_file))
+        for k, v in sd.items():
+            if k.endswith(".scales"):
+                assert torch.isfinite(v).all(), f"Non-finite scale in {layer_file.name}:{k}"
+                assert (v >= torch.tensor(1e-6, dtype=v.dtype)).all(), (
+                    f"Scale below 1e-6 in {layer_file.name}:{k}"
+                )
 
