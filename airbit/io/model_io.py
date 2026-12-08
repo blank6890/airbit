@@ -265,10 +265,14 @@ def load_airbit_causal_lm(
     dt = resolve_dtype(dtype, dev) if isinstance(dtype, str) else dtype
 
     hf_config = AutoConfig.from_pretrained(str(ckpt))
-    model = AutoModelForCausalLM.from_config(hf_config)
+    # Build zero-memory meta skeleton so 7B-70B models never allocate dense FP32 weights in RAM
+    with torch.device("meta"):
+        model = AutoModelForCausalLM.from_config(hf_config)
     layers = _locate_model_layers(model)
 
-    # Patch every converted layer with LittleBitLinear skeletons
+    load_dev_str = str(dev) if dev.type in ("cpu", "cuda") else "cpu"
+
+    # Patch every converted layer with LittleBitLinear skeletons and stream weights directly to `dev`
     for layer_idx_str, ranks in manifest["layer_ranks"].items():
         layer_idx = int(layer_idx_str)
         layer_mod = layers[layer_idx]
@@ -287,27 +291,47 @@ def load_airbit_causal_lm(
                 lb.pack()
             _set_nested_attr(layer_mod, suffix, lb)
 
+        # Materialize any remaining meta params (e.g. RMSNorm weights) in this layer on `dev`
+        layer_mod.to_empty(device=dev)
+
         layer_file = ckpt / "layers" / f"layer_{layer_idx:04d}.safetensors"
         if layer_file.exists():
-            layer_sd = load_file(str(layer_file), device="cpu")
+            layer_sd = load_file(str(layer_file), device=load_dev_str)
             # If loading QAT file into packed mode or vice-versa, handle transparently
             if use_packed and any(k.endswith(".u_latent") for k in layer_sd):
                 for suffix in ranks:
                     _get_nested_attr(layer_mod, suffix).unpack_to_qat(dtype=dt)
-                layer_mod.load_state_dict(layer_sd, strict=False)
+                layer_mod.load_state_dict(layer_sd, strict=False, assign=True)
                 pack_module_weights(layer_mod)
             else:
-                layer_mod.load_state_dict(layer_sd, strict=False)
+                layer_mod.load_state_dict(layer_sd, strict=False, assign=True)
+            del layer_sd
+
+    # Materialize remaining meta modules (embed_tokens, norm, lm_head) directly on `dev`
+    for name, mod in model.named_modules():
+        if any(p.is_meta for p in mod.parameters(recurse=False)) or any(
+            b is not None and b.is_meta for b in mod.buffers(recurse=False)
+        ):
+            mod.to_empty(device=dev, recurse=False)
+
+    # Re-initialize model-level RoPE buffers (non-persistent inv_freq is uninitialized after meta->to_empty)
+    backbone = getattr(model, "language_model", model)
+    backbone_model = getattr(backbone, "model", backbone)
+    if hasattr(backbone_model, "rotary_emb") and backbone_model.rotary_emb is not None:
+        rot_cls = type(backbone_model.rotary_emb)
+        text_cfg = getattr(hf_config, "text_config", hf_config)
+        backbone_model.rotary_emb = rot_cls(config=text_cfg).to(device=dev)
 
     # Load auxiliary weights (embed_tokens, norm, optional lm_head)
     aux_file = ckpt / "aux_weights.safetensors"
     if aux_file.exists():
-        aux_sd = load_file(str(aux_file), device="cpu")
-        model.load_state_dict(aux_sd, strict=False)
+        aux_sd = load_file(str(aux_file), device=load_dev_str)
+        model.load_state_dict(aux_sd, strict=False, assign=True)
+        del aux_sd
         if getattr(hf_config, "tie_word_embeddings", True) and hasattr(model, "tie_weights"):
             model.tie_weights()
 
-    # Cast floating tensors while preserving uint8 packed bitstreams
+    # Cast floating tensors while preserving uint8 packed bitstreams (and keeping RoPE inv_freq in fp32)
     for param in model.parameters():
         if param.is_floating_point():
             param.data = param.data.to(device=dev, dtype=dt)
@@ -316,7 +340,9 @@ def load_airbit_causal_lm(
             continue
         parent_name, _, leaf = buf_name.rpartition(".")
         parent = _get_nested_attr(model, parent_name) if parent_name else model
-        if buf.is_floating_point():
+        if "inv_freq" in leaf:
+            parent._buffers[leaf] = buf.to(device=dev)
+        elif buf.is_floating_point():
             parent._buffers[leaf] = buf.to(device=dev, dtype=dt)
         else:
             parent._buffers[leaf] = buf.to(device=dev)
